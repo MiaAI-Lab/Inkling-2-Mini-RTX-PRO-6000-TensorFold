@@ -16,7 +16,7 @@ Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 - **Model:** 26.4B total / 3.4B active (~5.4B effective) looped MoE (24 physical layers, middle 12 looped 3× = 48 visits; 8 of 128 experts; 40 sliding 1,024-token + 8 full-attention visits) + 23-layer `inkling2_vision` ViT encoder (`0.59 GiB` bf16). NVIDIA ModelOpt checkpoint: NVFP4 experts (layers 0–19), MXFP8 (20–23), bf16 MTP DSpark drafter (`mtp.safetensors`, `DRAFTER=dspark`).
 - **Default drafter:** [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), a DFlash 2 block-diffusion draft model (5 layers, 0.49B parameters, Apache-2.0), pinned at revision `4f9088ea`, fetched into `$HOME/models/hf/Inkling-2-Mini-DFlash2` by `scripts/fetch.sh drafter` (~1 GB) and SHA-256 verified. One pass drafts a block of 7 tokens from the target's visits 5, 23, 41 and the final norm; patch `0018` runs it natively in the engine (`--drafter /models/draft`), and the target verifies every draft, so replies are unchanged.
 - **Default checkpoint:** upstream `thinkingmachines/Inkling-2-Mini` (pinned rev `7a67ae23`, auto-downloaded into `$HOME/models/hf/Inkling-2-Mini` by `scripts/fetch.sh` and SHA-256 verified). Set `RERISKED=1` to serve a local [`Inkling-2-Mini-Derisked`](https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked) folder instead (never downloaded automatically; behaviorally modified derivative with most safety refusals removed—treat its output as untrusted data). Blackfrost's [deployment kit](https://huggingface.co/Blackfrost-AI/Inkling-2-Mini-Derisked/blob/main/deployment-kit/AGENT_INSTRUCTIONS.md) only ships for vLLM; MiaAI-Lab built full TensorFold parity for it (matching vLLM's `reasoning_effort`, `reasoning` output field, SHA-256 checks, and readiness gate).
-- **Default serving config:** GPU `0`, **262,144** context per stream (model limit 1,048,576), **8** concurrent streams (`~2.1M` active KV tokens + `16 GiB` prompt cache), `fp8` KV cache, DFlash2 drafter (`DRAFTS=1`, `DRAFTER=dflash2`), native CUDA vision (`VISION=1`), structured output / `tool_choice` (`libtfgrammar.so`), Blackwell native FP4/MXFP8 prefill tensor cores (`TF_INKLING2_PREFILL_TC=1`), and FP8 tensor-core prompt attention projections (`TF_INKLING2_ATTN_FP8_TC=1`).
+- **Default serving config:** GPU `0`, **1,047,552** context per stream (exact `1,048,576`-position / 1M physical KV ring after the engine's 1,024-token verify margin), **3** concurrent streams (`~3.14M` active KV tokens + `8.2 GiB` prompt cache), `fp8` KV cache, DFlash2 drafter (`DRAFTS=1`, `DRAFTER=dflash2`), native CUDA vision (`VISION=1`), structured output / `tool_choice` (`libtfgrammar.so`), Blackwell native FP4/MXFP8 prefill tensor cores (`TF_INKLING2_PREFILL_TC=1`), and FP8 tensor-core prompt attention projections (`TF_INKLING2_ATTN_FP8_TC=1`).
 - **One command:** `./start.sh` downloads weights, builds the `sm_120` image on first run, and starts the server; `./stop.sh` stops it.
 
 ## Performance
@@ -101,14 +101,15 @@ curl -s http://<host-address>:8888/health
 
 ## KV cache & VRAM budget
 
-On a 96 GiB RTX PRO 6000 with defaults (`CONTEXT=262144`, `PARALLEL=8`, `KV_DTYPE=fp8`, `DRAFTS=1`, `TENSORFOLD_MEMORY_RESERVE_GIB=4`):
+On a 96 GiB RTX PRO 6000 with defaults (`CONTEXT=1047552`, `PARALLEL=3`, `KV_DTYPE=fp8`, `DRAFTS=1`, `DRAFTER=dflash2`, `TENSORFOLD_MEMORY_RESERVE_GIB=4`):
 
-- **Weights & scratch:** ~19.9 GiB (`17.60 GiB` target + `1.67 GiB` DFlash2 + `0.59 GiB` vision + scratch)
-- **Active KV slots:** **36.7 GiB** (`4.59 GiB`/stream × 8 streams = **2,097,152 active tokens**, `fp8` target KV + DFlash2's fixed 40 MiB ring a stream)
-- **Prompt cache pool:** what's left after the `4.0 GiB` VRAM reserve, about 8 GiB more than with DSpark (DGX Spark measurement; not yet measured here)
-- **`DRAFTER=dspark`:** `1.54 GiB` of drafter weights, `5.56 GiB` a stream (DSpark's global layer keeps a bf16 K/V row a position), a 16.0 GiB prompt cache, ~60.5 GiB of KV memory in all
+- **Weights & scratch:** `17.60 GiB` target + `1.72 GiB` DFlash2 fixed + `0.59 GiB` vision + workspace/scratch (`81.94 GiB` total model allocation including active KV)
+- **Active KV slots:** **51.81 GiB** (`17.27 GiB`/stream × 3 streams = **3,142,656** served / **3,145,728** physical active tokens, `fp8` target KV + DFlash2's fixed `0.04 GiB` ring a stream; maximum concurrent 1M streams on 96 GiB — 4 streams need `79.24 GiB` vs `72.76 GiB` available after weights)
+- **Prompt cache pool:** **8.2 GiB** after the `4.0 GiB` VRAM reserve (`~83.0 GiB` used on GPU 0)
+- **Higher concurrency at shorter windows:** `CONTEXT=262144 PARALLEL=8 ./start.sh restart` serves 8 concurrent 256k streams (`4.59 GiB`/stream, `36.7 GiB` active KV) with a larger prompt cache pool
+- **`DRAFTER=dspark`:** adds `4,096` bytes/token for DSpark's bf16 global layer (`~21 GiB`/stream at 1M; use `PARALLEL=2` at 1M)
 
-Every stream reserves its full `CONTEXT` window at startup. Set `KV_DTYPE=bf16` (with e.g. `PARALLEL=4`) for exact bf16 KV caches; `TF_INKLING2_ATTN_FP8=0` for exact bf16 attention projections; `TF_INKLING2_PREFILL_TC=0` for exact bf16 prefill experts; `TF_INKLING2_ATTN_FP8_TC=0` for exact bf16-activation prompt attention projections.
+Every stream reserves its full `CONTEXT` window at startup. Set `KV_DTYPE=bf16` (with e.g. `PARALLEL=1` at 1M or `PARALLEL=4` at 256k) for exact bf16 KV caches; `TF_INKLING2_ATTN_FP8=0` for exact bf16 attention projections; `TF_INKLING2_PREFILL_TC=0` for exact bf16 prefill experts; `TF_INKLING2_ATTN_FP8_TC=0` for exact bf16-activation prompt attention projections.
 
 ## Configuration
 
@@ -120,8 +121,8 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override via envi
 | `SM` | `120` | CUDA SASS target (`120` for RTX PRO 6000 Blackwell; `121` for GB10) |
 | `RERISKED` | `0` | `0`: upstream `Inkling-2-Mini` (auto-fetched); `1`: local `Inkling-2-Mini-Derisked` |
 | `MODEL_DIR` | `$HOME/models/hf/Inkling-2-Mini` | checkpoint folder mounted read-only at `/models/ink` |
-| `PARALLEL` | `8` | concurrent request slots (each gets a full `CONTEXT` window) |
-| `CONTEXT` | `262144` | prompt + reply window per stream (up to `1048576`) |
+| `PARALLEL` | `3` | concurrent request slots (each gets a full `CONTEXT` window; 3 is max at 1M with DFlash2 on 96 GiB) |
+| `CONTEXT` | `1047552` | prompt + reply window per stream (max `1047552`, giving an exact `1048576`-position / 1M physical KV ring) |
 | `KV_DTYPE` | `fp8` | target KV cache format: `fp8` (default) or `bf16` (exact) |
 | `DRAFTS` | `1` | `1`: draft with `DRAFTER`; `0`: `--no-drafts` |
 | `DRAFTER` | `dflash2` | `dflash2`: the DFlash2 draft model (`--drafter /models/draft`); `dspark`: the checkpoint's DSpark head (`--drafter /models/ink`) |

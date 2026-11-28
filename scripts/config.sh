@@ -88,10 +88,11 @@ CONTAINER_NAME="${CONTAINER_NAME:-inkling2-mini-tf}"
 SERVED_NAME="${SERVED_NAME:-$MODEL_LABEL}"
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8888}"
-CONTEXT="${CONTEXT:-262144}"
-# 8 full windows at fp8 KV for both checkpoints. (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16:
-# KV_DTYPE=bf16 PARALLEL=4 serves that; fp8 is this deployment's choice.)
-PARALLEL="${PARALLEL:-8}"
+# 1M context (1,047,552 served tokens -> exact 1,048,576-position physical KV ring after the 1,024-token verify margin).
+CONTEXT="${CONTEXT:-1047552}"
+# 3 full 1M windows at fp8 KV with DFlash2 on 96 GiB VRAM (maximum concurrent 1M streams: 3 x 17.27 GiB + 8.2 GiB prompt cache).
+# (The Derisked kit's vLLM command leaves its KV cache at "auto", bf16: KV_DTYPE=bf16 PARALLEL=1 serves 1M, or PARALLEL=4 at 262144.)
+PARALLEL="${PARALLEL:-3}"
 MAX_TOKENS="${MAX_TOKENS:-32768}"
 # DRAFTS=1 drafts with DRAFTER; 0 passes --no-drafts.
 DRAFTS="${DRAFTS:-1}"

@@ -6,10 +6,10 @@
 # Stop it with ./stop.sh.
 #
 # Usage: ./start.sh [restart] [extra tensorfold-native serve args]
-#   ./start.sh                         # up to 8 requests at once, a 262,144-token window, DFlash2 drafts
+#   ./start.sh                         # up to 3 requests at once, a 1,047,552-token (1M physical) window, DFlash2 drafts
 #   ./start.sh restart                 # stop, then start again; the new arguments are checked before stopping
-#   ./start.sh restart --parallel 2 --context 131072
-#   CONTEXT=131072 ./start.sh restart  # a shorter window leaves memory for more streams or the prompt cache
+#   ./start.sh restart --parallel 8 --context 262144
+#   CONTEXT=262144 PARALLEL=8 ./start.sh restart  # a shorter window leaves memory for more streams or a larger prompt cache
 #   DRAFTS=0 ./start.sh restart        # no drafter (--no-drafts)
 #   DRAFTER=dspark ./start.sh restart  # the checkpoint's own DSpark head instead of DFlash2
 #   DRY_RUN=1 ./start.sh               # print the docker command and exit
@@ -34,7 +34,7 @@ esac
 for arg in "$@"; do [[ "$arg" == -h || "$arg" == --help ]] && { usage; exit 0; }; done
 
 [[ "$GPU_ID" =~ ^[0-9]+$ ]] || die "GPU_ID must be a single GPU index (0, 1, ...), not $GPU_ID"
-[[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1048576 ]] || die "CONTEXT is a token count up to 1048576 (the model's window), not $CONTEXT"
+[[ "$CONTEXT" =~ ^[1-9][0-9]*$ && "$CONTEXT" -le 1047552 ]] || die "CONTEXT is a token count up to 1047552 (1M physical ring 1048576 minus 1024-token verify margin), not $CONTEXT"
 [[ "$PARALLEL" =~ ^([1-9]|1[0-6])$ ]] || die "PARALLEL is 1 to 16, not $PARALLEL"
 [[ "$MAX_TOKENS" =~ ^[1-9][0-9]*$ ]] || die "MAX_TOKENS is a token count, not $MAX_TOKENS"
 for v in THINKING DRAFTS VISION VISION_URLS; do [[ "${!v}" =~ ^[01]$ ]] || die "$v is 0 or 1, not ${!v}"; done
