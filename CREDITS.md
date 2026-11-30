@@ -3,6 +3,11 @@
 This repository is a thin layer of scripts and engine patches. Its own work is licensed under the Apache License 2.0
 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` builds also carries TensorFold's license files from the pinned checkout.
 
+## Contributed in v3.5
+
+- Patch `0050` (stray-call rescue): designed and built by **professorpalmer** ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)). Tested and added to the
+  DGX Spark recipe by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** and ported here unchanged; see [`docs/patch-0050-stray-call-rescue.md`](docs/patch-0050-stray-call-rescue.md).
+
 ## Original in v3
 
 - Patches `0038`–`0041` and `0043`–`0049`: designed and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** for the

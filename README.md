@@ -11,7 +11,7 @@
   <img src=".github/rtx.webp" alt="Inkling 2 Mini on RTX PRO 6000 (TensorFold)" width="100%" />
 </p>
 
-Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA RTX PRO 6000 Blackwell** (96 GiB VRAM, `sm_120`, GPU 0 by default) through an OpenAI- and Anthropic-compatible API. It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit `dc2ca8a1`) plus `patches/0001`–`0049` (**v3**, ported from the [DGX Spark recipe](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold)) in a slim `nvidia/cuda:13.3.1-runtime-ubuntu24.04` container, with native CUDA multimodal vision (`inkling2_vision`: PNG, JPEG, WebP) and structured output / tool calling (`libtfgrammar.so`).
+Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** on a single **NVIDIA RTX PRO 6000 Blackwell** (96 GiB VRAM, `sm_120`, GPU 0 by default) through an OpenAI- and Anthropic-compatible API. It runs [TensorFold](https://github.com/ashhart/TensorFold)'s Zig engine (`tensorfold-native`, Jürgen Schmied's Inkling 2 Mini CUDA engine at [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), commit `dc2ca8a1`) plus `patches/0001`–`0050` (**v3.5**, ported from the [DGX Spark recipe](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold)) in a slim `nvidia/cuda:13.3.1-runtime-ubuntu24.04` container, with native CUDA multimodal vision (`inkling2_vision`: PNG, JPEG, WebP) and structured output / tool calling (`libtfgrammar.so`).
 
 - **Model:** 26.4B total / 3.4B active (~5.4B effective) looped MoE (24 physical layers, middle 12 looped 3× = 48 visits; 8 of 128 experts; 40 sliding 1,024-token + 8 full-attention visits) + 23-layer `inkling2_vision` ViT encoder (`0.59 GiB` bf16). NVIDIA ModelOpt checkpoint: NVFP4 experts (layers 0–19), MXFP8 (20–23), bf16 MTP DSpark drafter (`mtp.safetensors`, `DRAFTER=dspark`).
 - **Default drafter:** [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2), a DFlash 2 block-diffusion draft model (5 layers, 0.49B parameters, Apache-2.0), pinned at revision `4f9088ea`, fetched into `$HOME/models/hf/Inkling-2-Mini-DFlash2` by `scripts/fetch.sh drafter` (~1 GB) and SHA-256 verified. One pass drafts a block of 7 tokens from the target's visits 5, 23, 41 and the final norm; patch `0018` runs it natively in the engine (`--drafter /models/draft`), and the target verifies every draft, so replies are unchanged.
@@ -75,6 +75,12 @@ Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on a single *
 | ×8 | **471.6 tok/s** | 63.7 tok/s | 113 ms | **652.5 tok/s** | 91.9 tok/s | 234 ms |
 
 ## Checks
+
+**v3.5 (`0050`, stray-call rescue):** server-side only. The server's Inkling unit tests (87, including `0050`'s 15) pass in the build image, and
+`tools/exact.py`, structured output, `tool_choice` and vision pass on the running server. The agent-task results in
+[its doc](docs/patch-0050-stray-call-rescue.md) come from the DGX Spark and were not repeated here.
+
+**v3:**
 
 v3 (`0001`–`0049`), 2026-11-30, GPU 0, the default config (`CONTEXT=1047552`, `PARALLEL=3`, `KV_DTYPE=fp8`, DFlash2, `VISION=1`), image built by
 `scripts/prepare.sh`:
@@ -174,7 +180,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh). Override via envi
 - **Exact serial reference:** `"draft": false` on any request disables drafting; drafted replies match `"draft": false` token-for-token.
 - **Admission:** When all `PARALLEL` slots are full, new requests are rejected rather than queued.
 
-## Patches (`patches/0001`–`0049`)
+## Patches (`patches/0001`–`0050`)
 
 Applied in order onto TensorFold `dc2ca8a1` (`PR #4441`) by `scripts/prepare.sh`:
 
@@ -196,8 +202,9 @@ Applied in order onto TensorFold `dc2ca8a1` (`PR #4441`) by `scripts/prepare.sh`
 | `0034`–`0037` | Prefill attention & loop gates: in-kernel relative-position bias (`TF_INKLING2_PROMPT_ATTN_V2`), single-read prompt loop gates (`TF_INKLING2_PREFILL_GLUE_V2`), single-accumulator 8-warp FlashAttention-2 prompt attention with MMA bias and fused sink/gate (`TF_INKLING2_PROMPT_ATTN_FA2`), and tensor-core prompt loop gates & router/conv-tap row dots (`TF_INKLING2_LOOP_TC`, `TF_INKLING2_ROWS_TC`) |
 | `0038`–`0044` | One-launch sampled verify tail (`TF_INKLING2_SAMPLED_TAIL_V2`), reusable BF16 prompt scratch for FP8 global attention (`TF_INKLING2_FA2_KV8_EXPAND`), merged separate-input Q/K/V decode launch (`TF_INKLING2_QKV3`), full-vocabulary Block Verification for `top_k=0` (`TF_INKLING2_DFLASH2_BV_FULL`), lossless 12-bit `bf16x` target LM head (`TF_INKLING2_HEAD_BF16X`, after Andy Shu / pico), rank-ordered prompt MoE activations with 128-pair items (`TF_INKLING2_PROMPT_MOE_V2`), and E2 prompt kernels at every prompt chunk size |
 | `0045`–`0049` | **v3 (bit-identical or planner-only):** native `e4m3x2` widening on `<128`-column FP8 decode tiles (`TF_QMMF_BN64_NAT_E4M3`); re-timed shared verify and DFlash2 hold cost tables (`TF_INKLING2_DFLASH2_PRICING_V2`); 3-stage 48 KiB 128×128 row-scaled FP8 prompt projections, 2 CTAs/SM (`TF_CK8_3STAGE`); uncapped loop-gate register budget (`TF_INKLING2_LOOP_TC_R1`); bit-identical Prompt MoE V3 tiles (`TF_INKLING2_PROMPT_MOE_V3`) |
+| `0050` | **v3.5, stray-call rescue** (by professorpalmer, see [docs](docs/patch-0050-stray-call-rescue.md)): on requests that declare no tools, a reply that writes a tool-call block is returned as a fenced code block (or a one-line note when it has no code) instead of glued text. Reader-side only: tokens, sampling and tools-declared requests are unchanged. `TF_INKLING2_STRAY_CALLS=0` restores the old bytes; `TF_INKLING2_IMPLICIT_CODE_TOOL=1` (off) also shows a generic `python` tool to no-tools requests |
 
-`0030` and `0031`–`0049` are the DGX Spark recipe's `0019` and `0031`–`0049`, unchanged: they apply cleanly on this repository's `sm_120` stack
+`0030` and `0031`–`0050` are the DGX Spark recipe's `0019` and `0031`–`0050`, unchanged: they apply cleanly on this repository's `sm_120` stack
 and compile for `sm_120a`. Every one of them is on by default in the engine; set its switch to `0` to turn it off for an A/B (`start.sh` passes
 `TF_INKLING2_*`, `TF_NVFP4_*`, `TF_QMMF_*` and `TF_CK8_*` into the container).
 
@@ -218,7 +225,7 @@ and compile for `sm_120a`. Every one of them is on by default in the engine; set
 start.sh      set up (first run) and start the server on GPU_ID
 stop.sh       stop it and free VRAM
 scripts/      config.sh, prepare.sh, fetch.sh, banner.sh
-patches/      0001–0049 applied onto TensorFold at TF_REF
+patches/      0001–0050 applied onto TensorFold at TF_REF
 tools/        verification scripts
 CREDITS.md    upstream credits
 NOTICE        third-party notices
@@ -237,6 +244,7 @@ Apache-2.0, see [`LICENSE`](LICENSE). Model weights are not part of this reposit
 - **Inkling 2 Mini on CUDA:** Jürgen Schmied ([jschmied](https://github.com/jschmied), [PR #4441](https://github.com/ashhart/TensorFold/pull/4441), [#4640](https://github.com/ashhart/TensorFold/pull/4640)), [ajensenwaud](https://github.com/ajensenwaud) (Inkling 2 kernels & reply parser patch `0004`, #4124–#4128), [BlivionIaG](https://github.com/BlivionIaG), [sethforprivacy](https://github.com/sethforprivacy), [gilby](https://github.com/gilby), and [akol1](https://github.com/akol1).
 - **DFlash2 drafter (`0018`):** [tonyd2wild](https://github.com/tonyd2wild)'s independent Inkling 2 Mini DFlash2 patch ([Inkling-2-Mini-NVFP4-DGX-Spark](https://github.com/tonyd2wild/Inkling-2-Mini-NVFP4-DGX-Spark), Apache-2.0): the NVFP4 draft-head copy and the lone-stream draft chances calibrated by what landed. The draft model is [incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) by Inco AI, after [DFlash](https://github.com/z-lab/dflash) (z-lab, MIT).
 - **Prefill loop gate fusion, direct plane stores & 8,192-row chunks (`0028`–`0029`):** [plotarmordev](https://github.com/plotarmordev) ([PR #6](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/6) and [PR #7](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/7)).
+- **Stray-call rescue (`0050`, v3.5):** designed and built by **professorpalmer** ([kintsugi-method](https://github.com/professorpalmer/kintsugi-method/)); tested and added to the DGX Spark recipe by [MiaAI-Lab](https://github.com/MiaAI-Lab), ported here unchanged.
 - **v3 (`0030`–`0049`):** ported from the [DGX Spark recipe](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold); `0038`–`0041` and `0043`–`0049` are MiaAI-Lab's own. Ideas borrowed in `0031`–`0042` from [knapcio](https://github.com/knapcio)'s [Inkling-2-Mini-1x-DGX-Spark](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (MIT; `0032` embeds its 64K hot-vocabulary list, after FR-Spec), the 12-bit `bf16x` head format from [Andy Shu](https://github.com/blaesus)'s [dsgb10](https://github.com/blaesus/dsgb10) / [pico](https://github.com/Picom-code/pico-dgx-ds4) (MIT, `0042`), and Block Verification from Sun et al. (ICLR 2025, `0033`, `0041`).
 - **Blackwell prefill & chunking ideas:** [Basalt](https://github.com/jesdga95/basalt) by [jesdga95](https://github.com/jesdga95).
 - **Model & derivative:** [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) by Thinking Machines; `Inkling-2-Mini-Derisked` by Blackfrost.
