@@ -21,7 +21,38 @@ Serve **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)
 
 ## Performance
 
-### v3 (`0001`–`0049`) vs `0001`–`0029`: same-day A/B
+### sparkDash, v3.5 (`0001`–`0050`)
+
+Measured with [sparkDash](https://github.com/MiaAI-Lab/sparkDash/) on a single **NVIDIA RTX PRO 6000 Blackwell Workstation Edition** (`sm_120`,
+`Inkling-2-Mini`, the default serving config: `CONTEXT=1047552`, `PARALLEL=3`, `KV_DTYPE=fp8`, DFlash2, `TF_INKLING2_ATTN_FP8=1`,
+`TF_INKLING2_PREFILL_TC=1`, `TF_INKLING2_ATTN_FP8_TC=1`). "vs `0029`" compares with the earlier sparkDash prefill run on patches `0001`–`0029`.
+
+#### Prefill (300 W vs 600 W)
+
+| Context | 300 W tok/s | 300 W TTFT | vs `0029` | 600 W tok/s | 600 W TTFT | vs `0029` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4k (4,128 tok) | **22,528.7 tok/s** | 246 ms | +50% | **37,411.3 tok/s** | 172 ms | +49% |
+| 8k (8,224 tok) | **19,392.6 tok/s** | 486 ms | +41% | **32,217.6 tok/s** | 317 ms | +43% |
+| 16k (16,415 tok) | **18,180.3 tok/s** | 965 ms | +39% | **29,769.1 tok/s** | 613 ms | +39% |
+| 32k (32,800 tok) | **16,946.7 tok/s** | 2.00 s | +37% | **28,432.2 tok/s** | 1.22 s | +40% |
+| 64k (65,568 tok) | **14,881.8 tok/s** | 4.47 s | +35% | **24,610.4 tok/s** | 2.73 s | +34% |
+| 128k (131,105 tok) | **11,910.5 tok/s** | 11.07 s | +30% | **19,965.7 tok/s** | 6.63 s | +31% |
+| 256k (262,178 tok) | **8,412.0 tok/s** | 31.23 s | — | **14,306.1 tok/s** | 18.39 s | — |
+
+#### Decode — DFlash2 (Prose, `temp 0.7` · thinking on · `top_k 20`)
+
+| Streams | Prose agg | Prose / stream | TTFT |
+| --- | ---: | ---: | ---: |
+| ×1 | **226.7 tok/s** | 226.7 tok/s | 35 ms |
+| ×2 | **323.2 tok/s** | 163.4 tok/s | 118 ms |
+| ×4 | **362.0 tok/s** | 164.3 tok/s | 1.68 s |
+| ×8 | **413.1 tok/s** | 152.0 tok/s | 6.26 s |
+
+The default config serves **3 streams at once** (three 1M windows). At ×4 and ×8 the extra requests wait for a free slot: that is the TTFT, and
+the aggregate is three streams' worth. For more concurrent streams, shorten the window (`CONTEXT=262144 PARALLEL=8 ./start.sh restart`); the
+earlier ×4 / ×8 decode numbers below were measured that way.
+
+### Same-day A/B: v3 (`0001`–`0049`) vs `0001`–`0029`
 
 Same GPU 0, same day (2026-11-30), **300 W**, the default serving config (`CONTEXT=1047552`, `PARALLEL=3`, `KV_DTYPE=fp8`, DFlash2, `VISION=1`),
 the same image apart from the `tensorfold-native` binary. Decode is the sum of the server's per-stream rates, median of 3 runs; prefill is fresh
