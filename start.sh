@@ -19,7 +19,8 @@
 #   files    MODEL_DIR, DRAFTER_DIR, KERNEL_CACHE, STATE_DIR
 #   image    IMAGE, TF_REPO, TF_REF, ZIG_VERSION, BASE_IMAGE, CONTAINER_NAME
 #   setup    PREPARE (auto | 1 | 0), FOREGROUND=1, WAIT_TIMEOUT, DRY_RUN=1, MEM_NEED_GIB, MEM_CHECK=0
-#   engine   every TENSORFOLD_* and TF_INKLING2_* variable goes into the container (TENSORFOLD_API_KEY by name only)
+#   engine   every TENSORFOLD_*, TF_INKLING2_*, TF_NVFP4_*, TF_QMMF_*, TF_CK8_*, TF_REASONING_*, TF_TOOL_CALL_* and TF_KPROF*
+#            variable goes into the container (TENSORFOLD_API_KEY by name only)
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")"
 source ./scripts/config.sh
@@ -176,7 +177,7 @@ ENV_ARGS=()
 while IFS='=' read -r name _; do
   [[ "$name" == TENSORFOLD_API_KEY ]] && continue
   ENV_ARGS+=(-e "$name=${!name}")
-done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_NVFP4|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=' || true)
+done < <(env | grep -E '^(TENSORFOLD|TF_INKLING2|TF_NVFP4|TF_QMMF|TF_CK8|TF_REASONING|TF_TOOL_CALL)_[A-Z0-9_]+=|^TF_KPROF(_[A-Z0-9_]+)?=' || true)
 KEY_ARGS=(); [[ -z "${TENSORFOLD_API_KEY:-}" ]] || { export TENSORFOLD_API_KEY; KEY_ARGS=(-e TENSORFOLD_API_KEY); }
 
 step 3 "Launch: container $CONTAINER_NAME (GPU $GPU_ID)"

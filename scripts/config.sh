@@ -139,7 +139,9 @@ KV_DTYPE="${KV_DTYPE:-fp8}"
 export TF_INKLING2_ATTN_FP8="${TF_INKLING2_ATTN_FP8:-1}"
 # RTX PRO 6000 Blackwell (188 SMs, 1792 GB/s) runtime tuning (all exact; override to 0/1 to ablate):
 # - Disable GB10-calibrated verify/hold cost tables so multi-stream drafts stay active (+32–42% at 2–4 streams with
-#   DSpark; DFlash2's hold table is GB10's too, so its holds are priced free here as well).
+#   DSpark; DFlash2's hold table is GB10's too, so its holds are priced free here as well). Re-checked with v3's re-timed
+#   GB10 tables (patches 0030 and 0046) on 2026-11-30, 1M context, DFlash2, greedy: turning them on gives +8% at 1 stream
+#   but -25% to -50% at 2-3 streams, so they stay off here.
 # - Split FP4 down-projection across 2 warps/unit to fill 188 SMs, enable Blackwell PDL, and uncap global attention z-blocks.
 export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
 export TF_INKLING2_HOLD_COSTS="${TF_INKLING2_HOLD_COSTS:-0}"
@@ -152,6 +154,10 @@ export TF_INKLING2_PREFILL_TC="${TF_INKLING2_PREFILL_TC:-1}"
 # FP8 tensor-core prompt attention projections (patch 0022; lossy, engine default off): prompt activations
 # quantized per-row to e4m3 for native FP8 MMA (decode stays BF16). TF_INKLING2_ATTN_FP8_TC=0 for exact BF16.
 export TF_INKLING2_ATTN_FP8_TC="${TF_INKLING2_ATTN_FP8_TC:-1}"
+# Patches 0031-0049 (v2 + v3 from the DGX Spark recipe) are on by default in the engine; each has its own switch for an
+# A/B (=0 turns it off): TF_INKLING2_DFLASH2_VCAP, _DFLASH2_HOTVOCAB, _DFLASH2_BV, _DFLASH2_BV_FULL, _PROMPT_ATTN_V2,
+# _PREFILL_GLUE_V2, _PROMPT_ATTN_FA2, _LOOP_TC, _ROWS_TC, _SAMPLED_TAIL_V2, _FA2_KV8_EXPAND, _QKV3, _HEAD_BF16X,
+# _PROMPT_MOE_V2, _PROMPT_MOE_V3, _DFLASH2_PRICING_V2, _LOOP_TC_R1, TF_QMMF_BN64_NAT_E4M3 and TF_CK8_3STAGE.
 # The kit's vLLM serves reasoning in a `reasoning` field (its inkling reasoning parser); TensorFold names it
 # reasoning_content. For Derisked both are sent (TF_REASONING_FIELD: reasoning_content, reasoning or both).
 if [[ "$RERISKED" == 1 ]]; then export TF_REASONING_FIELD="${TF_REASONING_FIELD:-both}"; fi

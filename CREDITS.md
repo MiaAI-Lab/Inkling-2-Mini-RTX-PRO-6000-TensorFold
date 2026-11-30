@@ -3,6 +3,21 @@
 This repository is a thin layer of scripts and engine patches. Its own work is licensed under the Apache License 2.0
 ([`LICENSE`](LICENSE)). The image `scripts/prepare.sh` builds also carries TensorFold's license files from the pinned checkout.
 
+## Original in v3
+
+- Patches `0038`–`0041` and `0043`–`0049`: designed and built by **[MiaAI-Lab](https://github.com/MiaAI-Lab)** for the
+  [DGX Spark recipe](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold) and ported here to `sm_120`, not borrowed:
+  - `0038` a one-launch sampled verify tail;
+  - `0039` reusable BF16 prompt scratch for FP8 global attention;
+  - `0040` a merged separate-input Q/K/V decode launch;
+  - `0041` full-vocabulary Block Verification for `top_k=0` (Block Verification itself is Sun et al.'s algorithm);
+  - `0043` rank-ordered prompt MoE activations with 128-pair items, and `0044` consistent E2 prompt kernels at every chunk size;
+  - `0045`–`0049` (zero quality loss): native `e4m3x2` widening on narrow FP8 decode tiles, re-timed verify and DFlash2 hold cost tables,
+    3-stage 128×128 FP8 prompt projections (2 CTAs/SM, 0 spills), an uncapped loop-gate register budget, and Prompt MoE V3 tiles;
+  - the native TensorFold implementations of the ideas borrowed in `0031`–`0037` and `0042` (below), including the fix for TensorFold's
+    shared-round backoff found while building `0031`; the exact-law Block Verification unit tests (`mini_bv.zig`); and the zero-quality-loss
+    checks (`tools/exact.py`, token SHA parity).
+
 ## Model
 
 - **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** by Thinking Machines: the looped mixture-of-experts model, its
@@ -43,6 +58,13 @@ This repository is a thin layer of scripts and engine patches. Its own work is l
 - **NVIDIA**: the CUDA containers (`nvidia/cuda:13.3.1-devel-ubuntu24.04` / `runtime`) the image is based on, and Model Optimizer
   (the checkpoint's format).
 - **plotarmordev** ([plotarmordev](https://github.com/plotarmordev)): fused prompt loop `gate_prep` into `tf_ink2_loop_gate_down_rows` and direct consumer-plane stores from fused prompt attention projections ([PR #6](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/6), integrated in patch `0028` with `tf_ck8_128_row_split`), and widening prompt chunks from 4,096 to 8,192 rows ([PR #7](https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold/pull/7), integrated in patch `0029`).
+- **knapcio** ([knapcio](https://github.com/knapcio)): ideas borrowed from their SGLang recipe [Inkling-2-Mini-1x-DGX-Spark](https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark) (MIT).
+  Patch `0032` embeds the top 65,536 token IDs from its `inkling2-mini-hot-r2.json` hot-vocabulary list (idea from FR-Spec, Zhao et al., 2025),
+  and patches `0031`–`0042` adapt several single-Spark speed levers explored there (multi-stream verify-width capping, block verification,
+  in-kernel relative-position bias, fused loop-gate prefill, and 12-bit `bf16x` target head).
+- **Andy Shu** ([blaesus](https://github.com/blaesus)): [dsgb10](https://github.com/blaesus/dsgb10) / [pico](https://github.com/Picom-code/pico-dgx-ds4)
+  (MIT) lossless 12-bit `bf16x` tiled weight format, used for the target LM head in patch `0042`.
+- **Sun et al.**: "Block Verification Accelerates Speculative Decoding" (ICLR 2025), the algorithm implemented in patches `0033` and `0041`.
 - **[Basalt](https://github.com/jesdga95/basalt)** by [jesdga95](https://github.com/jesdga95): Blackwell `sm_120` Inkling 2 Mini prefill and chunking ideas.
 
 ## Recipe & Patches
@@ -64,3 +86,7 @@ This repository is a thin layer of scripts and engine patches. Its own work is l
   - `0015-mini-structured-output.patch` — structured output (`response_format`, `guided_*`) and `tool_choice` (`required` / named function) with grammar-masked draws and patched `libtfgrammar.so` (xgrammar v0.2.8 cache fix)
   - `0016-mini-vision.patch` — native CUDA `inkling2_vision` multimodal image encoder (`Inkling2ImageProcessor`, 23-layer PE-Lang ViT with 2D axial RoPE, LayerScale, `vision_kernel<64, 8>`, 2×2 spatial merge + GELU projector, and `--vision` server integration)
   - `0017-server-compat-fixes.patch` — server/API compatibility bundle: reply grammar OOM leak fix (adapted from SvangenStudios' PR #28), opt-in `TF_TOOL_CALL_GUARD=1` & rejected tool-envelope logging (`TF_TOOL_CALL_DEBUG=1`), `--vision-max-images` raised to 100, and `--dashboard-open`
+  - `0018`–`0029` — DFlash2 drafter, speed3 / next-round decode and prefill speedups, and plotarmordev's PR #6/#7 fusions (see README's patch table)
+  - `0030`–`0049` — v2 + v3 from the DGX Spark recipe (its `0019` and `0031`–`0049`): GB10-timed `shared_costs`/`hold_costs` tables,
+    DFlash2 verify-width caps, hot-vocabulary draft head, Block Verification, FA2 prompt attention, tensor-core loop gates, `bf16x` target head,
+    Prompt MoE V2/V3 tiles and 3-stage FP8 prompt projections (see README's patch table)
