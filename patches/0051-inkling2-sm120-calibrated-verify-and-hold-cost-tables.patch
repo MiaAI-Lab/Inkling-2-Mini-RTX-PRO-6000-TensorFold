@@ -1,0 +1,104 @@
+From 274c5486187b9b2591abc88bc0d3b1c626d2b933 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <zreich@server1>
+Date: Wed, 2 Dec 2026 20:14:14 +0000
+Subject: [PATCH] inkling2: RTX PRO 6000 (sm_120) calibrated verify and hold
+ cost tables
+
+On RTX PRO 6000 Blackwell (sm_120, 188 SMs, 1,792 GB/s, 300 W Max-Q), verify
+rounds run 3.1-4.2x faster than GB10 (8.1 ms at 1 row, 12.7 ms at 8 rows,
+21.5 ms at 24 rows, 30.3 ms at 64 rows) and DFlash2 holds run 3.3-3.5x faster
+(0.80 ms at 1 stream to 1.26 ms at 8 streams). Pairing GB10's 24-128 ms verify
+and 2.7-4.1 ms hold tables with live sm_120 wall-clock timings causes
+payHoldsFor / shared_drafts to overprice drafting and progressively disable
+drafts across multi-stream runs.
+
+TF_INKLING2_SM120_COSTS=1 selects the sm_120-timed verify and hold tables
+(measured with TF_INKLING2_VERIFY_TRACE=1 and TF_INKLING2_DRAFT_TRACE=1 across
+1-8 streams, FP8 KV, FP8 attention, DFlash2). Planner-only: output tokens are
+bit-identical to undrafted and unpriced runs.
+---
+ zig/src/families/inkling2/mini_backend.zig | 26 ++++++++++++++++++++--
+ zig/src/families/inkling2/mini_dflash.zig  | 16 ++++++++++++-
+ 2 files changed, 39 insertions(+), 3 deletions(-)
+
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index ac5adbe..cf61c5a 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -251,8 +251,8 @@ pub const Mini = struct {
+     /// with TF_INKLING2_COPY_DRAFTS=1), streams sharing a forward.
+     pub fn facts(x: *const Mini) lanes.Model {
+         const copies = copyDrafts();
+-        const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
+-        const wc: []const lanes.config.Cost = if (loneCostsOn()) &lone_costs else &.{};
++        const sc: []const lanes.config.Cost = if (!sharedCostsOn()) &.{} else if (sm120CostsOn()) &shared_costs_sm120 else if (pricingV2On()) &shared_costs_v2 else if (repriceOn()) &shared_costs else &shared_costs_old;
++        const wc: []const lanes.config.Cost = if (!loneCostsOn()) &.{} else if (sm120CostsOn()) &lone_costs_sm120 else &lone_costs;
+         return .{ .copy_drafts = copies, .exact_width = verify_rows, .gpu_tokens = false, .mtp = false, .speculate = false, .hidden_rows = true, .plain_share = true, .batch_rows = round_rows, .max_streams = @intCast(@min(x.m.slots, round_rows)), .shared_costs = sc, .window_costs = wc, .window_costs_lone = true };
+     }
+ 
+@@ -284,6 +284,28 @@ pub const Mini = struct {
+         return v[0] != '0';
+     }
+ 
++    /// A shared verify round's ms by total rows on one RTX PRO 6000 Blackwell Max-Q (sm_120, 300 W,
++    /// TF_INKLING2_VERIFY_TRACE=1, 2026-12-02, FP8 KV, FP8 attention, DFlash2, 1-8 streams).
++    const shared_costs_sm120 = [_]lanes.config.Cost{
++        .{ .width = 1, .ms = 8.1 },   .{ .width = 2, .ms = 9.4 },   .{ .width = 3, .ms = 10.3 },  .{ .width = 4, .ms = 11.3 },
++        .{ .width = 5, .ms = 11.8 },  .{ .width = 6, .ms = 12.5 },  .{ .width = 7, .ms = 12.6 },  .{ .width = 8, .ms = 12.7 },
++        .{ .width = 9, .ms = 14.6 },  .{ .width = 10, .ms = 15.4 }, .{ .width = 12, .ms = 16.4 }, .{ .width = 16, .ms = 18.3 },
++        .{ .width = 20, .ms = 20.2 }, .{ .width = 24, .ms = 21.5 }, .{ .width = 28, .ms = 23.3 }, .{ .width = 32, .ms = 25.1 },
++        .{ .width = 36, .ms = 26.1 }, .{ .width = 40, .ms = 27.1 }, .{ .width = 44, .ms = 27.8 }, .{ .width = 48, .ms = 28.4 },
++        .{ .width = 56, .ms = 29.7 }, .{ .width = 64, .ms = 30.3 },
++    };
++
++    const lone_costs_sm120 = [_]lanes.config.Cost{
++        .{ .width = 1, .ms = 8.1 },  .{ .width = 2, .ms = 9.8 },  .{ .width = 3, .ms = 10.3 }, .{ .width = 4, .ms = 11.4 },
++        .{ .width = 5, .ms = 11.8 }, .{ .width = 6, .ms = 12.5 }, .{ .width = 7, .ms = 12.6 }, .{ .width = 8, .ms = 12.7 },
++    };
++
++    /// TF_INKLING2_SM120_COSTS=1: select RTX PRO 6000 (sm_120) verify and hold cost tables.
++    pub fn sm120CostsOn() bool {
++        const v = std.c.getenv("TF_INKLING2_SM120_COSTS") orelse return false;
++        return v[0] == '1';
++    }
++
+     const shared_costs_old = [_]lanes.config.Cost{
+         .{ .width = 1, .ms = 30.1 },  .{ .width = 2, .ms = 38.3 },  .{ .width = 3, .ms = 45.8 },  .{ .width = 4, .ms = 50.6 },
+         .{ .width = 8, .ms = 60.5 },  .{ .width = 12, .ms = 72.0 }, .{ .width = 16, .ms = 76.0 }, .{ .width = 20, .ms = 81.0 },
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index c27eded..a840af2 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -151,6 +151,20 @@ const hold_costs_v2 = [_]HoldCost{
+ fn pricingV2On() bool {
+     return envOn("TF_INKLING2_DFLASH2_PRICING_V2");
+ }
++/// The hold pass timed on RTX PRO 6000 Blackwell Max-Q (sm_120, 300 W, TF_INKLING2_DRAFT_TRACE=1, 2026-12-02,
++/// FP8 layers, NVFP4 hot-vocabulary head); 5 to 7 streams run the 8-wide pass.
++const hold_costs_sm120 = [_]HoldCost{
++    .{ .streams = 1, .depth = 1, .ms = 0.80 }, .{ .streams = 1, .depth = 7, .ms = 0.80 },
++    .{ .streams = 2, .depth = 1, .ms = 0.83 }, .{ .streams = 2, .depth = 7, .ms = 0.83 },
++    .{ .streams = 3, .depth = 1, .ms = 0.93 }, .{ .streams = 3, .depth = 7, .ms = 0.93 },
++    .{ .streams = 4, .depth = 1, .ms = 0.95 }, .{ .streams = 4, .depth = 7, .ms = 0.95 },
++    .{ .streams = 5, .depth = 1, .ms = 1.23 }, .{ .streams = 5, .depth = 7, .ms = 1.23 },
++    .{ .streams = 8, .depth = 1, .ms = 1.26 }, .{ .streams = 8, .depth = 7, .ms = 1.26 },
++};
++fn sm120CostsOn() bool {
++    const v = std.c.getenv("TF_INKLING2_SM120_COSTS") orelse return false;
++    return v[0] == '1';
++}
+ const hold_costs_old = [_]HoldCost{
+     .{ .streams = 1, .depth = 1, .ms = 4.3 }, .{ .streams = 1, .depth = 7, .ms = 4.3 },
+     .{ .streams = 2, .depth = 1, .ms = 4.6 }, .{ .streams = 2, .depth = 7, .ms = 4.6 },
+@@ -773,7 +787,7 @@ pub const Drafter = struct {
+ 
+     fn factsFn(ptr: *anyopaque) dr.Facts {
+         const x = self(ptr);
+-        const costs: []const HoldCost = if (!costsOn()) &.{} else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
++        const costs: []const HoldCost = if (!costsOn()) &.{} else if (sm120CostsOn()) &hold_costs_sm120 else if (pricingV2On()) &hold_costs_v2 else if (repriceOn()) &hold_costs else &hold_costs_old;
+         return .{ .depth = depth, .step_ms = 0, .fixed_block = true, .plain_guard = true, .batched = true, .stream_bytes = laneBytes(), .hold_costs = costs, .chances = x.chances, .slack = if (x.chances) depth else 0, .confidence_floor = confidence(), .fresh_holds = x.vcap, .fresh_lone = x.vcap };
+     }
+ 
+-- 
+2.43.0
+
