@@ -138,13 +138,14 @@ KV_DTYPE="${KV_DTYPE:-fp8}"
 # TF_INKLING2_ATTN_FP8=0 serves the exact bf16 projections.
 export TF_INKLING2_ATTN_FP8="${TF_INKLING2_ATTN_FP8:-1}"
 # RTX PRO 6000 Blackwell (188 SMs, 1792 GB/s) runtime tuning (all exact; override to 0/1 to ablate):
-# - Disable GB10-calibrated verify/hold cost tables so multi-stream drafts stay active (+32–42% at 2–4 streams with
-#   DSpark; DFlash2's hold table is GB10's too, so its holds are priced free here as well). Re-checked with v3's re-timed
-#   GB10 tables (patches 0030 and 0046) on 2026-11-30, 1M context, DFlash2, greedy: turning them on gives +8% at 1 stream
-#   but -25% to -50% at 2-3 streams, so they stay off here.
+# - Enable sm_120-calibrated verify and DFlash2 hold cost tables (patch 0051; measured via TF_INKLING2_VERIFY_TRACE=1
+#   and TF_INKLING2_DRAFT_TRACE=1 at 1-8 streams: 8.1-30.3 ms verify and 0.80-1.26 ms holds). Replaces GB10's 24-128 ms
+#   tables that caused -25% to -50% drops at 2-3 streams; yields +2.6% to +26.4% across 1-3 streams with zero EMA drift
+#   and bit-identical output (override TF_INKLING2_SM120_COSTS=0 / SHARED_COSTS=0 / HOLD_COSTS=0 to ablate).
 # - Split FP4 down-projection across 2 warps/unit to fill 188 SMs, enable Blackwell PDL, and uncap global attention z-blocks.
-export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-0}"
-export TF_INKLING2_HOLD_COSTS="${TF_INKLING2_HOLD_COSTS:-0}"
+export TF_INKLING2_SHARED_COSTS="${TF_INKLING2_SHARED_COSTS:-1}"
+export TF_INKLING2_HOLD_COSTS="${TF_INKLING2_HOLD_COSTS:-1}"
+export TF_INKLING2_SM120_COSTS="${TF_INKLING2_SM120_COSTS:-1}"
 export TF_NVFP4_SPLIT_DOWN="${TF_NVFP4_SPLIT_DOWN:-1}"
 export TF_INKLING2_PDL="${TF_INKLING2_PDL:-1}"
 export TF_INKLING2_GLOBAL_ZCAP="${TF_INKLING2_GLOBAL_ZCAP:-0}"
