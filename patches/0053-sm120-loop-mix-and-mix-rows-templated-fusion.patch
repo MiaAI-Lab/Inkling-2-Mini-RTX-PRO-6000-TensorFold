@@ -1,0 +1,283 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Zach Reichert <zachreichert2000@gmail.com>
+Date: Wed, 2 Dec 2026 23:07:00 +0000
+Subject: [PATCH] inkling2: templated multi-query fusion in loopMixRow and
+ tf_ink2_mix_rows
+
+1. loop.cu: template loopMixRowImpl<NQ> (NQ = 1..4) with exact warp-order
+   blockSums<N>, collapsing 9 source passes into 2 passes for nq=4 (34.67 ->
+   18.88 us/call, -45.5% in TF_KPROF) with zero nq=1 regression.
+2. ops.cu: template mixRowsImpl<NQ> (NQ = 1..3) with register caching
+   (hc[NQ][kMixCache]) when C <= kMixCache * blockDim.x, eliminating the
+   second full global-memory pass over all source blocks.
+
+Bit-identical: tools/exact.py 6/6 PASS (724 drafts) + --pad 1k 2/2 PASS
+(225 drafts).
+---
+ zig/kernels/cuda/inkling2/loop.cu | 93 +++++++++++++++++++++++--------
+ zig/kernels/cuda/inkling2/ops.cu  | 68 ++++++++++++++++++++++-
+ 2 files changed, 134 insertions(+), 27 deletions(-)
+
+diff --git a/zig/kernels/cuda/inkling2/loop.cu b/zig/kernels/cuda/inkling2/loop.cu
+index 2a3fc9d..1ba5f60 100644
+--- a/zig/kernels/cuda/inkling2/loop.cu
++++ b/zig/kernels/cuda/inkling2/loop.cu
+@@ -31,6 +31,26 @@ __device__ __forceinline__ float blockSum(float v, float* sh) {
+     return t;
+ }
+ 
++template <int N>
++__device__ __forceinline__ void blockSums(float (&v)[N], float* sh) {
++    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
++#pragma unroll
++    for (int k = 0; k < N; ++k) v[k] = warpSum(v[k]);
++    __syncthreads();
++    if (lane == 0) {
++#pragma unroll
++        for (int k = 0; k < N; ++k) sh[k * kWarps + w] = v[k];
++    }
++    __syncthreads();
++#pragma unroll
++    for (int k = 0; k < N; ++k) {
++        float t = 0.0f;
++#pragma unroll
++        for (int i = 0; i < kWarps; ++i) t += sh[k * kWarps + i];
++        v[k] = t;
++    }
++}
++
+ }  // namespace ink2l
+ 
+ using namespace ink2l;
+@@ -76,8 +96,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) tf_ink2_loop_mix_layers(c
+     loopMixRow(a, blockIdx.x);
+ }
+ 
+-__device__ __forceinline__ void loopMixRow(const LoopMixArgs& a, size_t row, float* inv_out, float eps_unit, float* coef_out) {
+-    __shared__ float sh[kWarps];
++template <int NQ>
++__device__ __forceinline__ void loopMixRowImpl(const LoopMixArgs& a, size_t row, float* inv_out, float eps_unit, float* coef_out) {
++    __shared__ float sh[(1 + kMaxQueries) * kWarps];
+     __shared__ float inv[kMaxBlocks + 1];
+     __shared__ float coef[kMaxQueries][kMaxBlocks + 1];
+     const int H = a.H, S = a.n_blocks + 1;
+@@ -87,53 +108,79 @@ __device__ __forceinline__ void loopMixRow(const LoopMixArgs& a, size_t row, flo
+         return bf(static_cast<const uint16_t*>(a.partial)[row * H + i]);
+     };
+     for (int s = 0; s < S; ++s) {
+-        float acc = 0.0f;
++        float acc[1 + NQ];
++#pragma unroll
++        for (int k = 0; k < 1 + NQ; ++k) acc[k] = 0.0f;
+         for (int i = threadIdx.x; i < H; i += kThreads) {
+             const float v = src(s, i);
+-            acc = fmaf(v, v, acc);
++            acc[0] = fmaf(v, v, acc[0]);
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) acc[1 + q] = fmaf(a.query[q][i], v, acc[1 + q]);
++        }
++        blockSums<1 + NQ>(acc, sh);
++        if (threadIdx.x == 0) {
++            const float r = rsqrtf(acc[0] / static_cast<float>(H) + a.eps);
++            inv[s] = r;
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) coef[q][s] = acc[1 + q] * r * a.scale;
+         }
+-        const float t = blockSum(acc, sh);
+-        if (threadIdx.x == 0) inv[s] = rsqrtf(t / static_cast<float>(H) + a.eps);
+     }
+     __syncthreads();
+-    for (int q = 0; q < a.nq; ++q) {
++    if (threadIdx.x < NQ) {
++        const int q = threadIdx.x;
+         float score[kMaxBlocks + 1];
++        float m = -INFINITY, l = 0.0f;
+         for (int s = 0; s < S; ++s) {
+-            float acc = 0.0f;
+-            for (int i = threadIdx.x; i < H; i += kThreads) acc = fmaf(a.query[q][i], src(s, i), acc);
+-            score[s] = blockSum(acc, sh) * inv[s] * a.scale;
++            score[s] = coef[q][s];
++            m = fmaxf(m, score[s]);
+         }
+-        if (threadIdx.x == 0) {
+-            float m = -INFINITY, l = 0.0f;
+-            for (int s = 0; s < S; ++s) m = fmaxf(m, score[s]);
+-            for (int s = 0; s < S; ++s) {
+-                score[s] = expf(score[s] - m);
+-                l += score[s];
+-            }
+-            for (int s = 0; s < S; ++s) coef[q][s] = (score[s] / l) * inv[s];
++        for (int s = 0; s < S; ++s) {
++            score[s] = expf(score[s] - m);
++            l += score[s];
+         }
++        for (int s = 0; s < S; ++s) coef[q][s] = (score[s] / l) * inv[s];
+     }
+     __syncthreads();
+-    if (coef_out && threadIdx.x < a.nq * S) {
++    if (coef_out && threadIdx.x < NQ * S) {
+         const int q = threadIdx.x / S, s = threadIdx.x - q * S;
+         coef_out[(static_cast<size_t>(q) * a.rows + row) * (kMaxBlocks + 1) + s] = coef[q][s];
+     }
+-    for (int q = 0; q < a.nq; ++q) {
+-        float* dst = a.out + q * a.out_stride + row * H;
+-        float ss = 0.0f;
+-        for (int i = threadIdx.x; i < H; i += kThreads) {
+-            float u = 0.0f;
+-            for (int s = 0; s < S; ++s) u = fmaf(coef[q][s], src(s, i), u);
+-            if (!coef_out) dst[i] = u;
+-            ss = fmaf(u, u, ss);
++    float ss[NQ];
++#pragma unroll
++    for (int q = 0; q < NQ; ++q) ss[q] = 0.0f;
++    for (int i = threadIdx.x; i < H; i += kThreads) {
++        float u[NQ];
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) u[q] = 0.0f;
++        for (int s = 0; s < S; ++s) {
++            const float v = src(s, i);
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) u[q] = fmaf(coef[q][s], v, u[q]);
++        }
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) {
++            if (!coef_out) a.out[q * a.out_stride + row * H + i] = u[q];
++            if (inv_out) ss[q] = fmaf(u[q], u[q], ss[q]);
+         }
+-        if (inv_out) {
+-            const float t = rsqrtf(blockSum(ss, sh) / static_cast<float>(H) + eps_unit);
+-            if (threadIdx.x == 0) inv_out[static_cast<size_t>(q) * a.rows + row] = t;
++    }
++    if (inv_out) {
++        blockSums<NQ>(ss, sh);
++        if (threadIdx.x < NQ) {
++            const int q = threadIdx.x;
++            inv_out[static_cast<size_t>(q) * a.rows + row] = rsqrtf(ss[q] / static_cast<float>(H) + eps_unit);
+         }
+     }
+ }
+ 
++__device__ __forceinline__ void loopMixRow(const LoopMixArgs& a, size_t row, float* inv_out, float eps_unit, float* coef_out) {
++    switch (a.nq) {
++        case 1: loopMixRowImpl<1>(a, row, inv_out, eps_unit, coef_out); break;
++        case 2: loopMixRowImpl<2>(a, row, inv_out, eps_unit, coef_out); break;
++        case 3: loopMixRowImpl<3>(a, row, inv_out, eps_unit, coef_out); break;
++        default: loopMixRowImpl<4>(a, row, inv_out, eps_unit, coef_out); break;
++    }
++}
++
+ // The gates of one launch: gate g reads state h[g] (fp32 [rows, H]) and message plane slot[g] of msg.
+ struct LoopGateArgs {
+     const float* h[kMaxGates];
+diff --git a/zig/kernels/cuda/inkling2/ops.cu b/zig/kernels/cuda/inkling2/ops.cu
+index 0c9ff09..dff9a92 100644
+--- a/zig/kernels/cuda/inkling2/ops.cu
++++ b/zig/kernels/cuda/inkling2/ops.cu
+@@ -187,8 +187,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
+     }
+ }
+ 
+-// Wide calls (prompt chunks, wide verifies): the block-by-block mix, which hides its loads behind other rows.
+-extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs a) {
++template <int NQ>
++__device__ __forceinline__ void mixRowsImpl(const MixArgs& a) {
+     __shared__ float sh[32 * (1 + kMaxQueries)];
+     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
+     __shared__ float rr[kMaxBlocks + 1];
+@@ -201,21 +201,25 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
+     };
+     if (a.query) {
+         for (int j = 0; j < n; ++j) {
+-            float v[1 + kMaxQueries] = {0.0f, 0.0f, 0.0f, 0.0f};
++            float v[1 + NQ];
++#pragma unroll
++            for (int k = 0; k < 1 + NQ; ++k) v[k] = 0.0f;
+             for (int c = threadIdx.x; c < C; c += blockDim.x) {
+                 const float x = entry(j, c);
+                 v[0] += x * x;
+-                for (int q = 0; q < a.nq; ++q) v[1 + q] += x * a.query[static_cast<size_t>(q) * C + c];
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) v[1 + q] += x * a.query[static_cast<size_t>(q) * C + c];
+             }
+-            blockSums<1 + kMaxQueries>(v, sh);
++            blockSums<1 + NQ>(v, sh);
+             const float r = rsqrtf(v[0] / C + 1e-6f);
+             if (threadIdx.x == 0) {
+                 rr[j] = r;
+-                for (int q = 0; q < a.nq; ++q) wts[q][j] = v[1 + q] * r * rsqrtf(static_cast<float>(C));
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) wts[q][j] = v[1 + q] * r * rsqrtf(static_cast<float>(C));
+             }
+         }
+         __syncthreads();
+-        if (threadIdx.x < a.nq) {
++        if (threadIdx.x < NQ) {
+             float* l = wts[threadIdx.x];
+             float m = -INFINITY, t = 0.0f;
+             for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+@@ -224,7 +228,48 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
+         }
+         __syncthreads();
+     }
+-    for (int q = 0; q < a.nq; ++q) {
++    if (C <= kMixCache * static_cast<int>(blockDim.x)) {
++        float s[NQ];
++        float hc[NQ][kMixCache];
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) s[q] = 0.0f;
++        int k = 0;
++        for (int c = threadIdx.x; c < C; c += blockDim.x, ++k) {
++            float h[NQ];
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) h[q] = 0.0f;
++            if (a.query) {
++                for (int j = 0; j < n; ++j) {
++                    const float x = entry(j, c) * rr[j];
++#pragma unroll
++                    for (int q = 0; q < NQ; ++q) h[q] += wts[q][j] * x;
++                }
++            } else {
++                const float x = entry(a.n_blocks, c);
++#pragma unroll
++                for (int q = 0; q < NQ; ++q) h[q] = x;
++            }
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) {
++                hc[q][k] = h[q];
++                s[q] += h[q] * h[q];
++            }
++        }
++        blockSums<NQ>(s, sh);
++        float r[NQ];
++#pragma unroll
++        for (int q = 0; q < NQ; ++q) r[q] = rsqrtf(s[q] / C + a.eps);
++        k = 0;
++        for (int c = threadIdx.x; c < C; c += blockDim.x, ++k) {
++#pragma unroll
++            for (int q = 0; q < NQ; ++q) {
++                uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
++                o[c] = tobf(bf(a.norm[q][c]) * (hc[q][k] * r[q]));
++            }
++        }
++        return;
++    }
++    for (int q = 0; q < NQ; ++q) {
+         float s[1] = {0.0f};
+         for (int c = threadIdx.x; c < C; c += blockDim.x) {
+             float h = 0.0f;
+@@ -248,6 +293,15 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
+     }
+ }
+ 
++// Wide calls (prompt chunks, wide verifies): the block-by-block mix, which hides its loads behind other rows.
++extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs a) {
++    switch (a.nq) {
++        case 1: mixRowsImpl<1>(a); break;
++        case 2: mixRowsImpl<2>(a); break;
++        default: mixRowsImpl<3>(a); break;
++    }
++}
++
+ // out[row, j] = x[row, :] . W[j, :] in fp32 (bf16 inputs), a warp an output; act 1 takes the sigmoid; bf16 or fp32 out.
+ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                                                 void* __restrict__ out, int J, int C, int out_bf16, int act) {

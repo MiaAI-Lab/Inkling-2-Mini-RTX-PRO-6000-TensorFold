@@ -1,0 +1,50 @@
+From c9ea71abbfd97f7be8585af168df961674b7586d Mon Sep 17 00:00:00 2001
+From: Zach Reichert <zachreichert2000@gmail.com>
+Date: Wed, 2 Dec 2026 21:24:01 +0000
+Subject: [PATCH] inkling2/nvfp4_experts: sm_120 cp.async Ring D=2 and
+ wide_graph_cap=256
+
+1. nvfp4_experts.cu: on RTX PRO 6000 (sm_120, __CUDA_ARCH__ == 1200), use D=2
+   stages in the cp.async shared-memory Ring instead of D=4 (17 KiB vs 34 KiB
+   static smem per CTA -> 5 CTAs/SM vs 2 CTAs/SM), raising SM occupancy while
+   preserving cp.async GDDR7 latency hiding (exact same k-order sums,
+   bit-identical).
+2. mini_model.zig: raise wide_graph_cap from 64 to 256 to eliminate FIFO CUDA
+   graph ring evictions under dynamic VCAP + sm_120 cost-table verify widths.
+---
+ zig/kernels/cuda/nvfp4_experts.cu        | 4 ++++
+ zig/src/families/inkling2/mini_model.zig | 2 +-
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/nvfp4_experts.cu b/zig/kernels/cuda/nvfp4_experts.cu
+index 81ea1c4..43c2af8 100644
+--- a/zig/kernels/cuda/nvfp4_experts.cu
++++ b/zig/kernels/cuda/nvfp4_experts.cu
+@@ -137,7 +137,11 @@ struct Ring {
+ // A warp's ring of D shared k32 stages, filled by cp.async: the next D - 1 groups load while one group sums.
+ template <int M, int WARPS, typename Word>
+ struct Ring {
++#if __CUDA_ARCH__ == 1200
++  static constexpr int D = 2;  // sm_120: 17 KiB static smem (vs 34 KiB at D=4) raises SM occupancy while keeping cp.async
++#else
+   static constexpr int D = 4;
++#endif
+   Word w[WARPS][D][M][32];   // a lane's words
+   uint4 s[WARPS][D][M][4];   // the group's scales, read by t
+   uint2 x[WARPS][D][4][32];  // a lane's x0 then x1 inputs, h = 0 and 1
+diff --git a/zig/src/families/inkling2/mini_model.zig b/zig/src/families/inkling2/mini_model.zig
+index 5e00bdc..542f4a8 100644
+--- a/zig/src/families/inkling2/mini_model.zig
++++ b/zig/src/families/inkling2/mini_model.zig
+@@ -29,7 +29,7 @@ const WideGraph = struct {
+     key: WideGraphKey,
+     exec: cuda.graph.Exec,
+ };
+-const wide_graph_cap = 64;
++const wide_graph_cap = 256;
+ /// Decode rows a forward takes over every stream.
+ pub const round_rows = 64;
+ /// The widest window one stream verifies in a decode forward.
+-- 
+2.43.0
+
