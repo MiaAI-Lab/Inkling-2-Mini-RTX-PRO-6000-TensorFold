@@ -1,0 +1,125 @@
+From 1dba1764697b00f0d25f4da147346fece2e62800 Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:43:33 +0100
+Subject: [PATCH 65/74] cuda: opt-in SM120 vectorized fp32->bf16 MoE combine
+ kernel (TF_INKLING2_COMBINE_V2)
+
+---
+ zig/kernels/cuda/moe_glue.cu | 35 ++++++++++++++++++++++++++++++
+ zig/src/cuda/moe_glue.zig    | 41 +++++++++++++++++++++++++++++++++++-
+ 2 files changed, 75 insertions(+), 1 deletion(-)
+
+diff --git a/zig/kernels/cuda/moe_glue.cu b/zig/kernels/cuda/moe_glue.cu
+index a2a12be..233f202 100644
+--- a/zig/kernels/cuda/moe_glue.cu
++++ b/zig/kernels/cuda/moe_glue.cu
+@@ -326,3 +326,38 @@ extern "C" __global__ void __launch_bounds__(NT) tf_moe_combine(const void* y, i
+         store(out, out_kind, r * dims + d, acc);
+     }
+ }
++
++
++// High-occupancy vectorized fp32->bf16 combine (TF_INKLING2_COMBINE_V2): 1 warp (32 threads) x 2 cols/thread = 64 cols/CTA,
++// raising SM120 CTA count 4x (252 CTAs at B=7 vs 63) with float2 reads and __nv_bfloat162 stores, identical __fmaf_rn order.
++extern "C" __global__ void __launch_bounds__(32) tf_moe_combine_f32_bf16_v2(const float* __restrict__ y,
++                                                                          const float* __restrict__ w,
++                                                                          __nv_bfloat16* __restrict__ out,
++                                                                          int slots, int dims) {
++    const int64_t r = blockIdx.x;
++    const int d0 = (blockIdx.y * 32 + threadIdx.x) * 2;
++    if (d0 + 1 >= dims) return;
++    float acc0 = 0.f, acc1 = 0.f;
++    int k = 0;
++    for (; k + 8 <= slots; k += 8) {
++        float2 v[8];
++        float wk[8];
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            v[i] = *reinterpret_cast<const float2*>(y + (r * slots + k + i) * dims + d0);
++            wk[i] = w[r * slots + k + i];
++        }
++#pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            acc0 = __fmaf_rn(wk[i], v[i].x, acc0);
++            acc1 = __fmaf_rn(wk[i], v[i].y, acc1);
++        }
++    }
++    for (; k < slots; ++k) {
++        const float2 v = *reinterpret_cast<const float2*>(y + (r * slots + k) * dims + d0);
++        const float wk = w[r * slots + k];
++        acc0 = __fmaf_rn(wk, v.x, acc0);
++        acc1 = __fmaf_rn(wk, v.y, acc1);
++    }
++    *reinterpret_cast<__nv_bfloat162*>(out + r * dims + d0) = __floats2bfloat162_rn(acc0, acc1);
++}
+diff --git a/zig/src/cuda/moe_glue.zig b/zig/src/cuda/moe_glue.zig
+index 8920f4b..c201058 100644
+--- a/zig/src/cuda/moe_glue.zig
++++ b/zig/src/cuda/moe_glue.zig
+@@ -35,12 +35,34 @@ pub const MoeGlue = struct {
+     topk_score128_fn: Function, // the score form up to 128 experts
+     topk_groups_fn: Function, // the score form, group-limited
+     combine_fn: Function,
++    combine_v2_fn: Function,
++    combine_v2: bool,
++
++    /// TF_INKLING2_COMBINE_V2=1: opt-in vectorized 1-warp/64-col fp32->bf16 MoE combine (default OFF).
++    pub fn combineV2For(value: ?[]const u8) bool {
++        if (value) |v| return v.len > 0 and v[0] != '0';
++        return false;
++    }
++
++    fn combineV2On() bool {
++        return combineV2For(if (std.c.getenv("TF_INKLING2_COMBINE_V2")) |v| std.mem.span(v) else null);
++    }
+ 
+     pub fn load(d: *const Driver) !MoeGlue {
+         if (!kernels.available) return error.BuiltWithoutKernels;
+         var mod = try Module.load(d, kernels.moe_glue);
+         errdefer mod.unload();
+-        return .{ .mod = mod, .topk_fn = try mod.function("tf_moe_topk_sigmoid"), .topk_warp_fn = try mod.function("tf_moe_topk_sigmoid_warp"), .topk_score_fn = try mod.function("tf_moe_topk_sigmoid_score_warp"), .topk_score128_fn = try mod.function("tf_moe_topk_sigmoid_score_warp_128"), .topk_groups_fn = try mod.function("tf_moe_topk_sigmoid_score_groups"), .combine_fn = try mod.function("tf_moe_combine") };
++        return .{
++            .mod = mod,
++            .topk_fn = try mod.function("tf_moe_topk_sigmoid"),
++            .topk_warp_fn = try mod.function("tf_moe_topk_sigmoid_warp"),
++            .topk_score_fn = try mod.function("tf_moe_topk_sigmoid_score_warp"),
++            .topk_score128_fn = try mod.function("tf_moe_topk_sigmoid_score_warp_128"),
++            .topk_groups_fn = try mod.function("tf_moe_topk_sigmoid_score_groups"),
++            .combine_fn = try mod.function("tf_moe_combine"),
++            .combine_v2_fn = try mod.function("tf_moe_combine_f32_bf16_v2"),
++            .combine_v2 = combineV2On(),
++        };
+     }
+ 
+     pub fn unload(g: *MoeGlue) void {
+@@ -81,6 +103,17 @@ pub const MoeGlue = struct {
+     /// out [rows, dims] = the sum, in slot order, of w [rows, slots] (fp32) times y [rows, slots, dims].
+     pub fn combine(g: *const MoeGlue, s: Stream, y: u64, y_kind: Kind, w: u64, out: u64, out_kind: Kind, rows: usize, slots: usize, dims: usize) !void {
+         if (rows == 0) return;
++        if (g.combine_v2 and y_kind == .f32 and out_kind == .bf16 and dims % 2 == 0 and rows <= 32) {
++            var a: launch_.Args = .{};
++            a.add(y);
++            a.add(w);
++            a.add(out);
++            a.add(@as(i32, @intCast(slots)));
++            a.add(@as(i32, @intCast(dims)));
++            const gx: u32 = @intCast(rows);
++            const gy: u32 = @intCast((dims + 63) / 64);
++            return launch_.launch(g.combine_v2_fn, .{ .grid = .{ .x = gx, .y = gy, .z = 1 }, .block = .{ .x = 32 } }, s, &a);
++        }
+         var a: launch_.Args = .{};
+         a.add(y);
+         a.add(@as(i32, @backingInt(y_kind)));
+@@ -148,3 +181,9 @@ test "moe glue: topk refuses a group-limited route before any launch, and admits
+     r.score = false;
+     try std.testing.expectError(error.RouteOutOfRange, mg.topk(undefined, 0, null, r, 0, 0, 0));
+ }
++
++test "moe glue: combineV2For defaults OFF and honors TF_INKLING2_COMBINE_V2" {
++    try std.testing.expect(!MoeGlue.combineV2For(null));
++    try std.testing.expect(!MoeGlue.combineV2For("0"));
++    try std.testing.expect(MoeGlue.combineV2For("1"));
++}
+-- 
+2.54.0 (Apple Git-157)
+
