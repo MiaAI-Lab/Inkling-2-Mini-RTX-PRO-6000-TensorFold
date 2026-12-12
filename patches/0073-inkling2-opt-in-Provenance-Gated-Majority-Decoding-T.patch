@@ -1,0 +1,684 @@
+From 98a554c6a9a7f2ce7ae2bb624be4a118c211071c Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:49:52 +0100
+Subject: [PATCH 73/74] inkling2: opt-in Provenance-Gated Majority Decoding
+ (TF_INKLING2_PGMD=1)
+
+---
+ zig/kernels/cuda/sample.cu                 |  67 ++++++
+ zig/src/families/inkling2/inkling2.zig     |   3 +
+ zig/src/families/inkling2/mini_backend.zig |  78 +++++-
+ zig/src/families/inkling2/mini_bv.zig      |  64 +++++
+ zig/src/families/inkling2/mini_dflash.zig  |  24 +-
+ zig/src/families/inkling2/pgmd.zig         | 265 +++++++++++++++++++++
+ 6 files changed, 487 insertions(+), 14 deletions(-)
+ create mode 100644 zig/src/families/inkling2/pgmd.zig
+
+diff --git a/zig/kernels/cuda/sample.cu b/zig/kernels/cuda/sample.cu
+index 79799b5..ec4953b 100644
+--- a/zig/kernels/cuda/sample.cu
++++ b/zig/kernels/cuda/sample.cu
+@@ -522,6 +522,70 @@ __device__ void sample_full(const __nv_bfloat16* L, unsigned V, const Rule& rl,
+     if (r.t == 0) *PROB = expf(pick - m) / z; // the pick's share of the top_k mass at T
+ }
+ 
++// Provenance-Gated Majority Decoding (PGMD, Rule.pad != 0):
++//   pad & 0x80000000u : lock_any       (NOVEL answer phase: emit x1 if p1 >= 0.5 i.e. Z <= 2.0)
++//   pad & 0x40000000u : lock_if_token  (XSCRIBE: emit x1 if x1 == (pad & 0x00FFFFFFu) and p1 >= 0.5)
++// When rl.pad == 0 (PGMD off), this helper is never called -> 100% bit-exact baseline.
++template <bool MAP>
++__device__ bool pgmd_majority_lock(const __nv_bfloat16* L, unsigned V, const Rule& rl, const long long* IDS,
++                                   unsigned* TOK, float* PROB, Shared& s) {
++    const unsigned t = threadIdx.x, lane = t & 31u, sg = t >> 5;
++    const Row r{L, V, rl.inv_t, t, lane, sg};
++    const float m = row_max(r, s);
++    if (!isfinite(m)) return false;
++    const float lo = fmaxf(m + rl.min_log, m - NEVER);
++    float z = 0.0f;
++    unsigned bk = 0u, bi = 0xFFFFFFFFu;
++    for (unsigned i = t; i < V; i += TG) {
++        const float v = r.v(i);
++        if (!(v >= lo)) continue;
++        z += expf(v - m);
++        const unsigned k = key(v);
++        if (k > bk || (k == bk && i < bi)) {
++            bk = k;
++            bi = i;
++        }
++    }
++#pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++        const unsigned ok = __shfl_xor_sync(FULL, bk, off);
++        const unsigned oi = __shfl_xor_sync(FULL, bi, off);
++        if (ok > bk || (ok == bk && oi < bi)) {
++            bk = ok;
++            bi = oi;
++        }
++    }
++    const float zt = group_sum(z, r, s);
++    if (lane == 0) {
++        s.ush[sg] = bk;
++        s.ush2[sg] = bi;
++    }
++    __syncthreads();
++    if (t == 0) {
++        unsigned best_k = 0u, best_i = 0xFFFFFFFFu;
++        for (unsigned g = 0; g < NSG; g++) {
++            if (s.ush[g] > best_k || (s.ush[g] == best_k && s.ush2[g] < best_i)) {
++                best_k = s.ush[g];
++                best_i = s.ush2[g];
++            }
++        }
++        bool hit = false;
++        if (best_i < V && zt > 0.0f && zt <= 2.0f) {
++            const unsigned mapped = MAP ? static_cast<unsigned>(IDS[best_i]) : best_i;
++            const bool want = ((rl.pad & 0x80000000u) != 0u) ||
++                              (((rl.pad & 0x40000000u) != 0u) && (mapped == (rl.pad & 0x00FFFFFFu)));
++            if (want) {
++                *TOK = mapped;
++                if (PROB) *PROB = 1.0f / zt;
++                hit = true;
++            }
++        }
++        s.st[0] = hit ? 1u : 0u;
++    }
++    __syncthreads();
++    return s.st[0] != 0u;
++}
++
+ // The Metal engine's choice: tf_sample_full for top_k off or past 1,024, else tf_gpu_sample; OWN: rule[r] and meta[r].
+ template <bool MAP, bool OWN = false>
+ __device__ void draw(const __nv_bfloat16* L, unsigned V, const Rule* rule, const int* meta, int offset, unsigned* TOK,
+@@ -531,6 +595,9 @@ __device__ void draw(const __nv_bfloat16* L, unsigned V, const Rule* rule, const
+     const Rule rl = rule[OWN ? row : 0u];
+     const unsigned position = static_cast<unsigned>(meta[OWN ? row : 0u] + static_cast<int>(OWN ? 0u : row) + 1 + offset);
+     const __nv_bfloat16* L_row = L + static_cast<size_t>(row) * V;
++    if (rl.pad != 0u) {
++        if (pgmd_majority_lock<MAP>(L_row, V, rl, IDS, TOK + row, PROB ? PROB + row : nullptr, s)) return;
++    }
+     if (rl.top_k == 0u || rl.top_k > C) {
+         sample_full<MAP>(L_row, V, rl, position, IDS, TOK + row, PROB ? PROB + row : nullptr, s);
+     } else {
+diff --git a/zig/src/families/inkling2/inkling2.zig b/zig/src/families/inkling2/inkling2.zig
+index e01d9b4..8994f41 100644
+--- a/zig/src/families/inkling2/inkling2.zig
++++ b/zig/src/families/inkling2/inkling2.zig
+@@ -19,6 +19,8 @@ pub const mini_dspark = @import("mini_dspark.zig");
+ pub const mini_dflash = @import("mini_dflash.zig");
+ /// Block verification of DFlash2's sampled drafts (TF_INKLING2_DFLASH2_BV).
+ pub const mini_bv = @import("mini_bv.zig");
++/// Provenance-Gated Majority Decoding (TF_INKLING2_PGMD).
++pub const pgmd = @import("pgmd.zig");
+ /// The float64 reference the CUDA forward's greedy tokens are checked against.
+ pub const mini_ref = @import("mini_ref.zig");
+ /// The native CUDA registry's entry for inkling2_loop (native/cuda_families.zig).
+@@ -40,6 +42,7 @@ test {
+     _ = mini_dspark;
+     _ = mini_dflash;
+     _ = mini_bv;
++    _ = pgmd;
+     _ = mini_backend;
+     _ = mini_snap;
+     _ = mini_disk;
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index 26779bf..db80b10 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -10,6 +10,38 @@ const snap = @import("mini_snap.zig");
+ const mini_vision = @import("mini_vision.zig");
+ const dflash = @import("mini_dflash.zig");
+ const bv = @import("mini_bv.zig");
++const pgmd = @import("pgmd.zig");
++
++/// Compute the PGMD lock for row `r` of a verify window (handling both chain and tree parents).
++fn pgmdWindowLock(stream: *const Stream, tokens: []const u32, parents: ?[]const i32, r: usize, vocab: usize) pgmd.Lock {
++    var extra_buf: [mm.window_rows]u32 = undefined;
++    var extra_len: usize = 0;
++    if (parents) |ps| {
++        var rev: [mm.window_rows]u32 = undefined;
++        var rev_len: usize = 0;
++        var cur: usize = r;
++        while (cur > 0 and rev_len < rev.len) {
++            rev[rev_len] = tokens[cur - 1];
++            rev_len += 1;
++            const p = ps[cur];
++            if (p <= 0) break;
++            cur = @intCast(p);
++        }
++        for (0..rev_len) |j| extra_buf[j] = rev[rev_len - 1 - j];
++        extra_len = rev_len;
++    } else {
++        extra_len = @min(r, tokens.len);
++        @memcpy(extra_buf[0..extra_len], tokens[0..extra_len]);
++    }
++    const extra = extra_buf[0..extra_len];
++    var sim_think = stream.think_open;
++    for (extra) |tok| {
++        if (@as(i64, tok) == stream.think_start and stream.think_arm) sim_think = true;
++        if (@as(i64, tok) == stream.think_end) sim_think = false;
++    }
++    const prov = pgmd.classifySplit(stream.context.items, extra, stream.prompt_len, stream.decode_spans, pgmd.inkling2_roles, pgmd.default_min_k, vocab);
++    return pgmd.lockFor(prov, sim_think);
++}
+ 
+ const be = lanes.backend;
+ const Stream = lanes.Stream;
+@@ -460,7 +492,9 @@ pub const Mini = struct {
+                 continue;
+             }
+             for (0..n) |r| {
+-                t.rules[at + r] = l.rule_host;
++                var rule_r = l.rule_host;
++                rule_r.pad = if (pgmd.enabled()) pgmd.encodePad(pgmdWindowLock(w.stream, w.tokens, w.parents, r, v)) else 0;
++                t.rules[at + r] = rule_r;
+                 t.meta[at + r] = @intCast(w.positions[0] - 1 + r);
+             }
+             if (n_runs > 0 and runs[n_runs - 1][0] + runs[n_runs - 1][1] == at) {
+@@ -543,17 +577,27 @@ pub const Mini = struct {
+         var fid: [verify_rows][bv.top + 1]u32 = undefined;
+         var p: [verify_rows]bv.Law = undefined;
+         var q: [verify_rows]bv.Law = undefined;
++        var pgmd_one: [verify_rows][1]f64 = undefined;
++        const pgmd_on = pgmd.enabled();
+         for (0..n) |i| {
+             const row = words[i * bv.law_words ..][0..bv.law_words];
+             if (row[0] & bv.full_flag != 0) {
+                 // full-vocabulary: the candidates at their exact probabilities and the GPU's outside draw
+                 p[i] = bv.fullLaw(row, &fid[i], pp[i][0 .. bv.top + 1]) orelse return;
++                if (pgmd_on) {
++                    const lock = pgmdWindowLock(w.stream, w.tokens, w.parents, i, x.vocab());
++                    _ = bv.applyPgmdLock(&p[i], bv.fullExplicitLen(row, p[i]), lock, &pgmd_one[i]);
++                }
+                 continue;
+             }
+             const kept = row[0];
+             if (kept == 0 or kept > bv.law_k) return;
+             bv.softmax(@ptrCast(row[2 + bv.law_k ..][0..kept]), pp[i][0..kept]);
+             p[i] = .{ .ids = row[2..][0..kept], .probs = pp[i][0..kept] };
++            if (pgmd_on) {
++                const lock = pgmdWindowLock(w.stream, w.tokens, w.parents, i, x.vocab());
++                _ = bv.applyPgmdLock(&p[i], p[i].ids.len, lock, &pgmd_one[i]);
++            }
+         }
+         for (0..g) |i| {
+             const row = laws.rows[i * 2 * bv.top ..][0 .. 2 * bv.top];
+@@ -718,12 +762,7 @@ pub const Mini = struct {
+         }
+         const l = got.value_ptr;
+         l.sampled = false;
+-        if (cuda.sample.ruleFor(s.sampling)) |r| {
+-            try x.upload(l.rule, std.mem.asBytes(&r));
+-            l.sampled = true;
+-            l.rule_host = r;
+-            if (x.dflash != null) bv.warnIfFallback(r, &l.bv_fallback_warned);
+-        }
++        try x.syncRule(s, l);
+         s.cached = 0;
+         l.fill = x.resumeAt(s, l, p.len);
+         // shared KV: a prompt from its start holds no pages yet (a restored one holds its snapshot's)
+@@ -901,10 +940,30 @@ pub const Mini = struct {
+         }
+     }
+ 
++    /// Refresh the lane's GPU sampling rule when PGMD updates `r.pad` or `s.sampling` changes mid-stream.
++    fn syncRule(x: *Mini, s: *const Stream, l: *Lane) !void {
++        if (cuda.sample.ruleFor(s.sampling)) |r_base| {
++            var r = r_base;
++            if (pgmd.enabled()) {
++                const prov = pgmd.classify(s.context.items, s.prompt_len, s.decode_spans, pgmd.inkling2_roles, pgmd.default_min_k, x.vocab());
++                r.pad = pgmd.encodePad(pgmd.lockFor(prov, s.think_open));
++            }
++            if (!l.sampled or !std.mem.eql(u8, std.mem.asBytes(&l.rule_host), std.mem.asBytes(&r))) {
++                try x.upload(l.rule, std.mem.asBytes(&r));
++                l.sampled = true;
++                l.rule_host = r;
++                if (x.dflash != null) bv.warnIfFallback(r, &l.bv_fallback_warned);
++            }
++        } else {
++            l.sampled = false;
++        }
++    }
++
+     fn first(ptr: *anyopaque, s: *Stream, position: u64) anyerror!u64 {
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
++        try x.syncRule(s, l);
+         const h = x.next;
+         l.first_handle = h;
+         try x.drawRows(l, l.last, 0, 1, position, x.handle(), 0, &.{}, 0);
+@@ -916,6 +975,7 @@ pub const Mini = struct {
+         const x = self(ptr);
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         if (position != l.len or l.fill != null) return error.PositionMismatch;
++        try x.syncRule(s, l);
+         _ = try x.maskWords(mask, 1);
+         const h = x.next;
+         l.first_handle = h;
+@@ -954,6 +1014,7 @@ pub const Mini = struct {
+         const l = x.lanes.getPtr(s) orelse return error.UnknownStream;
+         const t = try x.value(feed);
+         if (position != l.len + 1) return error.PositionMismatch;
++        try x.syncRule(s, l);
+         x.m.lazy_ok = lazyRow(x, l, position, 0);
+         defer x.m.lazy_ok = false;
+         try x.m.forward(x.k, x.s, &.{.{ .slot = l.slot, .p0 = l.len, .tokens = &.{t} }}, false, 0, 1);
+@@ -975,7 +1036,7 @@ pub const Mini = struct {
+         const r = l.rule_host;
+         const whole = r.top_k == 0 or r.top_k >= x.vocab();
+         const cut = r.top_p > 0 and r.top_p < 1;
+-        if (!whole or cut or !(r.inv_t > 0) or !std.math.isFinite(r.inv_t) or r.min_log > -24.0) return false;
++        if (!whole or cut or !(r.inv_t > 0) or !std.math.isFinite(r.inv_t) or r.min_log > -24.0 or r.pad != 0) return false;
+         x.m.lazy_rows[at] = .{ .seed = r.seed, .inv_t = r.inv_t, .min_log = r.min_log, .pos = @intCast(position), .mode = 1 };
+         return true;
+     }
+@@ -1004,6 +1065,7 @@ pub const Mini = struct {
+             if (w.masks.len != 0) _ = try x.maskWords(w.masks, w.rows());
+             masked = masked or w.masks.len != 0;
+             const l = x.lanes.getPtr(w.stream) orelse return error.UnknownStream;
++            try x.syncRule(w.stream, l);
+             if (w.rows() > effectiveVerifyRows()) return error.WindowTooWide;
+             l.base = l.len;
+             l.rows.clearRetainingCapacity();
+diff --git a/zig/src/families/inkling2/mini_bv.zig b/zig/src/families/inkling2/mini_bv.zig
+index f7b9a92..4b89d31 100644
+--- a/zig/src/families/inkling2/mini_bv.zig
++++ b/zig/src/families/inkling2/mini_bv.zig
+@@ -22,6 +22,7 @@
+ //! (whether X_k is verified depends on X_1..X_{k-1} only: the drafter's chances are the rows' max-q under BV, never
+ //! the draft's own probability).
+ const std = @import("std");
++const pgmd = @import("pgmd.zig");
+ 
+ /// The drafter's candidates a row (DFlash2's selector_top_k).
+ pub const top = 16;
+@@ -168,6 +169,46 @@ pub const Law = struct {
+     }
+ };
+ 
++/// Number of explicit candidate entries at the front of a `fullLaw` (excluding any trailing aggregate `outside` slot).
++pub fn fullExplicitLen(words: []const u32, law: Law) usize {
++    if (words.len < full_words or words[0] != full_flag | top) return law.ids.len;
++    if (law.ids.len == 0) return 0;
++    const outside = words[3 + 2 * top];
++    if (outside == none or law.ids[law.ids.len - 1] != outside) return law.ids.len;
++    for (words[2..][0..top]) |cid| if (cid == outside) return law.ids.len;
++    return law.ids.len - 1;
++}
++
++/// PGMD inside the full-law Block Verification path (NEVER via min_p/top_p):
++/// When an explicit candidate (`i < explicit_len`, excluding any aggregate `outside` tail slot)
++/// has single-token probability `p_i >= 0.5` and satisfies `lock`, collapse `law` in-place to
++/// the deterministic point mass `1[x = x1]` so `bv.verify` stays 100% active and exact.
++pub fn applyPgmdLock(law: *Law, explicit_len: usize, lock: pgmd.Lock, one_prob: *[1]f64) bool {
++    if (lock == .none) return false;
++    const lim = @min(explicit_len, law.ids.len);
++    var best_i: ?usize = null;
++    var best_p: f64 = 0.0;
++    for (0..lim) |i| {
++        const p = law.probs[i];
++        if (p > best_p or (best_i != null and p == best_p and law.ids[i] < law.ids[best_i.?])) {
++            best_p = p;
++            best_i = i;
++        }
++    }
++    const idx = best_i orelse return false;
++    if (!(best_p >= 0.5)) return false;
++    const x1 = law.ids[idx];
++    switch (lock) {
++        .none => return false,
++        .lock_any => {},
++        .lock_if_token => |tok| if (x1 != tok) return false,
++    }
++    one_prob[0] = 1.0;
++    law.ids = law.ids[idx .. idx + 1];
++    law.probs = one_prob[0..1];
++    return true;
++}
++
+ /// A law from scaled logits (softmax in f64): the same law as the race over them.
+ pub fn softmax(values: []const f32, out: []f64) void {
+     var m: f64 = -std.math.inf(f64);
+@@ -1127,3 +1168,26 @@ test "bv fallback guardrail: detects min_p / top_p without top_k in 1..64 and al
+     try testing.expect(r_topk != null);
+     try testing.expect(std.mem.indexOf(u8, r_topk.?, "law_k") != null);
+ }
++
++test "pgmd inside BV fullLaw collapses majority explicit candidates and never locks outside aggregate" {
++    var one_prob: [1]f64 = undefined;
++    const ids = [_]u32{ 10, 20, 999 }; // 999 = outside aggregate slot (index 2)
++    // Case 1: explicit candidate 10 has p = 0.65 >= 0.5 -> lock_any and lock_if_token(10) collapse to 1[x=10]
++    const probs_maj = [_]f64{ 0.65, 0.25, 0.10 };
++    var law1: Law = .{ .ids = &ids, .probs = &probs_maj };
++    try testing.expect(applyPgmdLock(&law1, 2, .lock_any, &one_prob));
++    try testing.expectEqual(@as(usize, 1), law1.ids.len);
++    try testing.expectEqual(@as(u32, 10), law1.ids[0]);
++    try testing.expectApproxEqAbs(@as(f64, 1.0), law1.at(10), 1e-12);
++
++    // lock_if_token(20) does NOT lock because x1 == 10 != 20
++    var law2: Law = .{ .ids = &ids, .probs = &probs_maj };
++    try testing.expect(!applyPgmdLock(&law2, 2, .{ .lock_if_token = 20 }, &one_prob));
++    try testing.expectEqual(@as(usize, 3), law2.ids.len);
++
++    // Case 2: outside aggregate (index 2) has mass 0.70, explicit candidates < 0.5 -> NEVER lock outside slot!
++    const probs_out = [_]f64{ 0.20, 0.10, 0.70 };
++    var law3: Law = .{ .ids = &ids, .probs = &probs_out };
++    try testing.expect(!applyPgmdLock(&law3, 2, .lock_any, &one_prob));
++    try testing.expectEqual(@as(usize, 3), law3.ids.len);
++}
+diff --git a/zig/src/families/inkling2/mini_dflash.zig b/zig/src/families/inkling2/mini_dflash.zig
+index 613e654..dea6ceb 100644
+--- a/zig/src/families/inkling2/mini_dflash.zig
++++ b/zig/src/families/inkling2/mini_dflash.zig
+@@ -189,11 +189,14 @@ pub fn suffixMaxDraft() usize {
+     return S.v.?;
+ }
+ 
+-/// Backwards n-gram suffix lookup over `tokens` (ending with `pending`): finds the longest match of length `k` in
+-/// `[min_k_in, suffix_max_k]` ending at an earlier position with at least 2 real continuation tokens, preferring
+-/// longer `k` and breaking ties by most recent occurrence. Fills `out` with the continuation (wrapping periodically
+-/// when a short repeating match sits within `out.len` of the tail) and returns `k`, or null to fall back to DFlash2.
+-fn suffixLookup(tokens: []const u32, pending: u32, min_k_in: usize, vocab: usize, out: []u32) ?usize {
++pub const SuffixHit = struct {
++    k: usize,
++    hit_e: usize,
++    period: usize,
++};
++
++/// Backwards n-gram suffix lookup exposing match length `k`, source position `hit_e`, and `period`.
++pub fn suffixLookupHit(tokens: []const u32, pending: u32, min_k_in: usize, vocab: usize, out: []u32) ?SuffixHit {
+     if (out.len == 0) return null;
+     const min_k = std.math.clamp(min_k_in, 2, suffix_max_k);
+     const n = tokens.len;
+@@ -226,7 +229,16 @@ fn suffixLookup(tokens: []const u32, pending: u32, min_k_in: usize, vocab: usize
+         if (tok >= vocab) return null;
+         out[j] = tok;
+     }
+-    return best_k;
++    return .{ .k = best_k, .hit_e = hit_e, .period = period };
++}
++
++/// Backwards n-gram suffix lookup over `tokens` (ending with `pending`): finds the longest match of length `k` in
++/// `[min_k_in, suffix_max_k]` ending at an earlier position with at least 2 real continuation tokens, preferring
++/// longer `k` and breaking ties by most recent occurrence. Fills `out` with the continuation (wrapping periodically
++/// when a short repeating match sits within `out.len` of the tail) and returns `k`, or null to fall back to DFlash2.
++fn suffixLookup(tokens: []const u32, pending: u32, min_k_in: usize, vocab: usize, out: []u32) ?usize {
++    const h = suffixLookupHit(tokens, pending, min_k_in, vocab, out) orelse return null;
++    return h.k;
+ }
+ 
+ const HoldCost = lanes.hold_price.HoldCost;
+diff --git a/zig/src/families/inkling2/pgmd.zig b/zig/src/families/inkling2/pgmd.zig
+new file mode 100644
+index 0000000..393cda9
+--- /dev/null
++++ b/zig/src/families/inkling2/pgmd.zig
+@@ -0,0 +1,265 @@
++//! Provenance-Gated Majority Decoding (PGMD) for Inkling-2-Mini.
++//!
++//! Classifies each decoding position using backwards suffix-lookup (`hit_e`) + prompt role spans:
++//!   - SELF    : hit lies in assistant-authored tokens (earlier assistant turns or current reply),
++//!               or a short-period self-repetition run (including period-1 loops skipped by suffixLookup).
++//!               -> Keeps baseline T=1.0 law p(x) in BOTH phases (preserves identical loop-escape hazard).
++//!   - XSCRIBE : hit lies in user/tool prompt tokens with predicted continuation `copy_tok`.
++//!               -> Locks deterministically to x1 when x1 == copy_tok and p1 >= 0.5 (BOTH phases).
++//!   - NOVEL   : no suffix hit and no short-period self-repeat.
++//!               -> Locks deterministically to x1 when p1 >= 0.5 in the ANSWER phase only (!think_open);
++//!                  keeps baseline p(x) during thinking so minority "wait, actually" pivots survive.
++//!
++//! Applied strictly inside the full-law / sampling path (NEVER via `min_p` / `top_p`) so Block
++//! Verification remains 100% eligible and active, and `TF_INKLING2_PGMD=0` is bit-exact baseline parity.
++const std = @import("std");
++
++pub const none: u32 = 0xFFFF_FFFF;
++pub const max_k: usize = 8;
++pub const max_scan: usize = 262_144;
++pub const default_min_k: usize = 4;
++
++/// Default PGMD state when TF_INKLING2_PGMD is not set in the environment.
++pub const default_enabled: bool = false;
++
++/// Bit encoding into CUDA `sample.cu` `Rule.pad` (0 = PGMD off / bit-exact baseline).
++pub const pad_lock_any: u32 = 0x8000_0000;
++pub const pad_lock_tok_flag: u32 = 0x4000_0000;
++pub const pad_tok_mask: u32 = 0x00FF_FFFF;
++
++pub const Kind = enum(u8) {
++    self,
++    xscribe,
++    novel,
++};
++
++pub const Lock = union(enum) {
++    none,
++    lock_any,
++    lock_if_token: u32,
++};
++
++pub const Provenance = struct {
++    kind: Kind,
++    copy_tok: u32 = none,
++    hit_e: ?usize = null,
++    match_k: usize = 0,
++};
++
++pub const RoleTokens = struct {
++    model: u32 = none,
++    user: u32 = none,
++    system: u32 = none,
++    tool: u32 = none,
++};
++
++/// Native Inkling-2-Mini chat role marker token IDs (used when `decode_spans` is empty).
++pub const inkling2_roles: RoleTokens = .{
++    .user = 200000,
++    .model = 200001,
++    .system = 200002,
++    .tool = 200003,
++};
++
++pub fn parseEnabled(raw: ?[]const u8, fallback: bool) bool {
++    const text = raw orelse return fallback;
++    const trimmed = std.mem.trim(u8, text, " \t\r\n");
++    if (trimmed.len == 0) return fallback;
++    if (std.mem.eql(u8, trimmed, "1") or std.ascii.eqlIgnoreCase(trimmed, "true") or std.ascii.eqlIgnoreCase(trimmed, "on")) return true;
++    if (std.mem.eql(u8, trimmed, "0") or std.ascii.eqlIgnoreCase(trimmed, "false") or std.ascii.eqlIgnoreCase(trimmed, "off")) return false;
++    return fallback;
++}
++
++/// Process-cached PGMD toggle: checks `TF_INKLING2_PGMD`.
++pub fn enabled() bool {
++    const S = struct {
++        var v: ?bool = null;
++    };
++    if (S.v == null) {
++        const raw: ?[]const u8 = if (std.c.getenv("TF_INKLING2_PGMD")) |e|
++            std.mem.span(e)
++        else
++            null;
++        S.v = parseEnabled(raw, default_enabled);
++    }
++    return S.v.?;
++}
++
++pub fn encodePad(lock: Lock) u32 {
++    return switch (lock) {
++        .none => 0,
++        .lock_any => pad_lock_any,
++        .lock_if_token => |tok| if (tok <= pad_tok_mask) (pad_lock_tok_flag | tok) else 0,
++    };
++}
++
++pub fn decodePad(pad: u32) Lock {
++    if (pad == 0) return .none;
++    if ((pad & pad_lock_any) != 0) return .lock_any;
++    if ((pad & pad_lock_tok_flag) != 0) return .{ .lock_if_token = pad & pad_tok_mask };
++    return .none;
++}
++
++pub fn lockFor(prov: Provenance, think_open: bool) Lock {
++    return switch (prov.kind) {
++        .self => .none,
++        .xscribe => if (prov.copy_tok != none) .{ .lock_if_token = prov.copy_tok } else .none,
++        .novel => if (!think_open) .lock_any else .none,
++    };
++}
++
++inline fn at(head: []const u32, tail: []const u32, idx: usize) u32 {
++    return if (idx < head.len) head[idx] else tail[idx - head.len];
++}
++
++fn isShortSelfRun(head: []const u32, tail: []const u32, n: usize, prompt_len: usize) bool {
++    if (n <= prompt_len) return false;
++    const em_len = n - prompt_len;
++    if (em_len < 3) return false;
++    // Period-1 run (skipped by suffixLookup since e starts at n - 3): >= 3 identical tail tokens in reply.
++    const t0 = at(head, tail, n - 1);
++    if (at(head, tail, n - 2) == t0 and at(head, tail, n - 3) == t0) return true;
++    // Period-2..4 short self-repetition in current reply: >= p + 2 matching tail tokens.
++    inline for (2..5) |p| {
++        if (em_len >= 2 * p + 2) {
++            var ok = true;
++            for (0..p + 2) |k| {
++                if (at(head, tail, n - 1 - k) != at(head, tail, n - 1 - p - k)) {
++                    ok = false;
++                    break;
++                }
++            }
++            if (ok) return true;
++        }
++    }
++    return false;
++}
++
++fn isAssistantOrigin(head: []const u32, tail: []const u32, hit_e: usize, prompt_len: usize, assistant_spans: []const [2]u32, roles: RoleTokens) bool {
++    if (hit_e >= prompt_len) return true;
++    for (assistant_spans) |span| {
++        if (hit_e >= span[0] and hit_e < span[1]) return true;
++    }
++    if (roles.model != none) {
++        var i: usize = hit_e;
++        while (true) {
++            const tok = at(head, tail, i);
++            if (tok == roles.model) return true;
++            if (tok == roles.user or tok == roles.system or tok == roles.tool) return false;
++            if (i == 0) break;
++            i -= 1;
++        }
++    }
++    return false;
++}
++
++/// Classify the next token position after `head ++ tail` using backwards suffix lookup (`hit_e`)
++/// and prompt role spans (`assistant_spans` and optional Inkling-2 `roles`).
++pub fn classifySplit(
++    head: []const u32,
++    tail: []const u32,
++    prompt_len: usize,
++    assistant_spans: []const [2]u32,
++    roles: RoleTokens,
++    min_k_in: usize,
++    vocab: usize,
++) Provenance {
++    const n = head.len + tail.len;
++    if (isShortSelfRun(head, tail, n, prompt_len)) {
++        return .{ .kind = .self };
++    }
++    const min_k = std.math.clamp(min_k_in, 2, max_k);
++    if (n < min_k + 2) return .{ .kind = .novel };
++    const t0 = at(head, tail, n - 1);
++    const t1 = at(head, tail, n - 2);
++    const lo: usize = @max(min_k - 1, n -| max_scan);
++    var best_e: ?usize = null;
++    var best_k: usize = 0;
++    var e: usize = n - 3;
++    while (true) {
++        if (at(head, tail, e) == t0 and at(head, tail, e - 1) == t1) {
++            const k_lim = @min(max_k, e + 1);
++            var k: usize = 2;
++            while (k < k_lim and at(head, tail, e - k) == at(head, tail, n - 1 - k)) : (k += 1) {}
++            if (k >= min_k and k > best_k) {
++                best_k = k;
++                best_e = e;
++                if (best_k == max_k) break;
++            }
++        }
++        if (e == lo) break;
++        e -= 1;
++    }
++    const hit_e = best_e orelse return .{ .kind = .novel };
++    const copy_tok = at(head, tail, hit_e + 1);
++    if (copy_tok >= vocab) return .{ .kind = .novel };
++    if (isAssistantOrigin(head, tail, hit_e, prompt_len, assistant_spans, roles)) {
++        return .{ .kind = .self, .hit_e = hit_e, .match_k = best_k };
++    }
++    return .{ .kind = .xscribe, .copy_tok = copy_tok, .hit_e = hit_e, .match_k = best_k };
++}
++
++pub fn classify(
++    tokens: []const u32,
++    prompt_len: usize,
++    assistant_spans: []const [2]u32,
++    roles: RoleTokens,
++    min_k_in: usize,
++    vocab: usize,
++) Provenance {
++    return classifySplit(tokens, &.{}, prompt_len, assistant_spans, roles, min_k_in, vocab);
++}
++
++test "pgmd: classifies SELF (current reply, assistant span, inkling2 role, period-1), XSCRIBE, and NOVEL" {
++    const t = std.testing;
++    // 1. User prompt tokens [user, 10, 11, 12, 13, 99, ...] copied in reply -> XSCRIBE with copy_tok = 99
++    const seq_xscribe = [_]u32{ 200000, 10, 11, 12, 13, 99, 77, 200010, 1, 2, 10, 11, 12, 13 };
++    const p1 = classify(&seq_xscribe, 8, &.{}, inkling2_roles, 4, 250000);
++    try t.expectEqual(Kind.xscribe, p1.kind);
++    try t.expectEqual(@as(u32, 99), p1.copy_tok);
++    try t.expectEqual(@as(?usize, 4), p1.hit_e);
++    try t.expectEqual(Lock{ .lock_if_token = 99 }, lockFor(p1, true));
++    try t.expectEqual(Lock{ .lock_if_token = 99 }, lockFor(p1, false));
++
++    // 2. Hit inside earlier assistant turn via Inkling-2 <|message_model|> -> SELF (both phases unlocked)
++    const seq_asst_role = [_]u32{ 200000, 5, 200010, 200001, 10, 11, 12, 13, 99, 200006, 200000, 6, 200010, 10, 11, 12, 13 };
++    const p2 = classify(&seq_asst_role, 13, &.{}, inkling2_roles, 4, 250000);
++    try t.expectEqual(Kind.self, p2.kind);
++    try t.expectEqual(Lock.none, lockFor(p2, true));
++    try t.expectEqual(Lock.none, lockFor(p2, false));
++
++    // 3. Hit inside explicit decode_spans -> SELF even without Inkling-2 role tokens
++    const seq_span = [_]u32{ 1, 2, 10, 11, 12, 13, 99, 3, 4, 10, 11, 12, 13 };
++    const p3 = classify(&seq_span, 9, &.{.{ 2, 7 }}, .{}, 4, 250000);
++    try t.expectEqual(Kind.self, p3.kind);
++
++    // 4. Hit inside current reply (>= prompt_len) -> SELF (prevents 0069 heredoc loops!)
++    const seq_reply = [_]u32{ 1, 2, 3, 4, 10, 11, 12, 13, 50, 51, 10, 11, 12, 13 };
++    const p4 = classify(&seq_reply, 4, &.{}, .{}, 4, 250000);
++    try t.expectEqual(Kind.self, p4.kind);
++    try t.expectEqual(Lock.none, lockFor(p4, false));
++
++    // 5. Period-1 self-repeat (skipped by suffixLookup) -> SELF
++    const seq_p1 = [_]u32{ 1, 2, 3, 4, 77, 77, 77 };
++    const p5 = classify(&seq_p1, 4, &.{}, .{}, 4, 250000);
++    try t.expectEqual(Kind.self, p5.kind);
++
++    // 6. NOVEL: no suffix match -> unlocked in thinking, lock_any in answer phase
++    const seq_novel = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
++    const p6 = classify(&seq_novel, 5, &.{}, .{}, 4, 250000);
++    try t.expectEqual(Kind.novel, p6.kind);
++    try t.expectEqual(Lock.none, lockFor(p6, true));
++    try t.expectEqual(Lock.lock_any, lockFor(p6, false));
++
++    // 7. Split classification matches contiguous classification identically
++    const ps = classifySplit(seq_xscribe[0..11], seq_xscribe[11..], 8, &.{}, inkling2_roles, 4, 250000);
++    try t.expectEqual(p1.kind, ps.kind);
++    try t.expectEqual(p1.copy_tok, ps.copy_tok);
++    try t.expectEqual(p1.hit_e, ps.hit_e);
++
++    // 8. Rule.pad encode/decode round-trip
++    try t.expectEqual(@as(u32, 0), encodePad(.none));
++    try t.expectEqual(Lock.none, decodePad(0));
++    try t.expectEqual(Lock.lock_any, decodePad(encodePad(.lock_any)));
++    try t.expectEqual(Lock{ .lock_if_token = 123456 }, decodePad(encodePad(.{ .lock_if_token = 123456 })));
++}
+-- 
+2.54.0 (Apple Git-157)
+
