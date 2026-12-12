@@ -1,0 +1,127 @@
+From 65e2d6011c29a935d7f5c0a487cbb27b0ab708b9 Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:49:52 +0100
+Subject: [PATCH 74/74] core: pin same-turn pre-reply KV anchor in keepDecoded
+
+---
+ zig/src/core/lane_cache_queue.zig | 93 ++++++++++++++++++++++++++++++-
+ 1 file changed, 92 insertions(+), 1 deletion(-)
+
+diff --git a/zig/src/core/lane_cache_queue.zig b/zig/src/core/lane_cache_queue.zig
+index e9fe7ef..6b85a79 100644
+--- a/zig/src/core/lane_cache_queue.zig
++++ b/zig/src/core/lane_cache_queue.zig
+@@ -74,6 +74,39 @@ pub fn shouldKeepDecoded(s: *const lanes.Stream) bool {
+     return s.first_forced_at == null and s.reason != .length;
+ }
+ 
++/// Dual-fit guard for `keepDecoded`: pin the deepest same-turn pre-reply anchor `B`
++/// when `B` + reply-end `at` fit alongside borrowed, shared, and reservation-protected entries.
++fn findSameTurnAnchor(store: *pc.Store, full: []const u32, p_len: usize, born: u32, at: u32, images: []const lanes.stream.Image, frame: u32) ?*pc.Entry {
++    const cache_images = @import("cache_images.zig");
++    const prev_q, const prev_f = .{ store.image_query, store.image_frame };
++    store.image_query, store.image_frame = .{ images, frame };
++    defer {
++        store.image_query, store.image_frame = .{ prev_q, prev_f };
++    }
++    var best: ?*pc.Entry = null;
++    for (store.entries.items) |e| {
++        if (e.expired or e.born != born or e.at == 0 or e.at >= at) continue;
++        if (e.tokens.len > p_len or !std.mem.eql(u32, full[0..e.tokens.len], e.tokens)) continue;
++        if (!cache_images.matches(store, e)) continue;
++        if (best == null or e.at > best.?.at) best = e;
++    }
++    const anchor = best orelse return null;
++    var bytes = anchor.bytes +| store.family.vtable.bytes(store.family.ptr, at);
++    var slots: usize = 2;
++    if (store.reservation_guard) |g| {
++        bytes +|= g.promised.bytes;
++        slots +|= g.promised.slots;
++    }
++    for (store.entries.items) |other| {
++        if (other == anchor or other.expired) continue;
++        const guarded = if (store.reservation_guard) |g| g.protects(store, other) else false;
++        if (other.borrowers == 0 and !other.shared and !guarded and !store.keep_others) continue;
++        bytes +|= other.bytes;
++        slots +|= 1;
++    }
++    return if (bytes <= store.budget and slots <= store.most) anchor else null;
++}
++
+ /// Snapshot a finished stream's live post-decode KV state (`prompt ++ emitted[0..at-prompt.len]`) before release.
+ pub fn keepDecoded(h: *LaneHost, job: *Job, s: *lanes.Stream, at: u32) void {
+     const store = h.cache orelse return;
+@@ -92,7 +125,13 @@ pub fn keepDecoded(h: *LaneHost, job: *Job, s: *lanes.Stream, at: u32) void {
+     const before = store.reservation_guard;
+     store.reservation_guard = snapshot.guard();
+     defer store.reservation_guard = before;
+-    _ = store.keepBornFrame(full, r.bornLen(), at, s, &.{}, &.{}, r.images, job.frame);
++    const born = r.bornLen();
++    const pin = findSameTurnAnchor(store, full, p_len, born, at, r.images, job.frame);
++    if (pin) |e| e.borrowers += 1;
++    defer if (pin) |e| {
++        e.borrowers -= 1;
++    };
++    _ = store.keepBornFrame(full, born, at, s, &.{}, &.{}, r.images, job.frame);
+ }
+ 
+ fn keepAt(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32, cancelled: bool) void {
+@@ -309,3 +348,55 @@ test "keepDecoded skips forced warn/wrap and length-truncated turns to prevent K
+     for (prompt_t1_clean[430..], 0..) |*tok, i| tok.* = @intCast(6000 + i);
+     try std.testing.expectEqual(@as(u32, 430), store.find(&prompt_t1_clean, &.{}, &.{}).?.at);
+ }
++
++test "keepDecoded preserves same-turn pre-reply anchor B ahead of idle oldest entries" {
++    const Fake = @import("prompt_cache_fake.zig").Fake;
++    const a = std.testing.allocator;
++    var f: Fake = .{ .gpa = a };
++    // Pooled family charges 90 + at: shared 127 (217) + idle 350 (440) + B 400 (490) + C 430 (520) = 1667.
++    // Budget 1300 fits shared(217) + B(490) + C(520) = 1227, requiring eviction of 1 entry.
++    var store = pc.Store.init(a, f.pooled(), .{ .min_prompt = 0 }, 1300);
++    defer store.deinit();
++
++    var prompt_t: [410]u32 = undefined;
++    for (&prompt_t, 0..) |*tok, i| tok.* = @intCast(100 + i);
++    var idle_prompt: [360]u32 = undefined;
++    for (&idle_prompt, 0..) |*tok, i| tok.* = @intCast(9000 + i);
++
++    // Populate shared system prefix (127), idle older conversation (350), and active turn pre-reply anchor B (400).
++    try store.shared_keys.append(a, pc.Store.sharedKey(prompt_t[0..127]));
++    f.at = 127;
++    try std.testing.expect(store.keepBorn(&prompt_t, 127, 127, null, &.{}, &.{}));
++    f.at = 350;
++    try std.testing.expect(store.keepBorn(&idle_prompt, 360, 350, null, &.{}, &.{}));
++    f.at = 400;
++    try std.testing.expect(store.keepBorn(&prompt_t, 410, 400, null, &.{}, &.{}));
++
++    var h: LaneHost = .{ .gpa = a, .io = std.testing.io, .core = undefined, .info_ = .{} };
++    h.cache = &store;
++    const req_t: @import("engine_api.zig").Request = .{ .prompt = &prompt_t, .max_tokens = 256 };
++    var job_t: Job = .{ .host = &h, .id = 1, .request = &req_t, .sink = undefined };
++
++    var gen: [20]u32 = undefined;
++    for (&gen, 0..) |*tok, i| tok.* = @intCast(2000 + i);
++    var clean_s = try lanes.Stream.init(a, .{ .id = "clean-turn", .prompt = &prompt_t, .max_new = 256 });
++    defer clean_s.deinit(a);
++    _ = try clean_s.commit(a, &gen, &.{});
++    clean_s.finished = true;
++    clean_s.reason = .stop;
++
++    f.at = @intCast(prompt_t.len + clean_s.emitted().len);
++    keepDecoded(&h, &job_t, &clean_s, f.at);
++
++    // Idle older conversation must be evicted; BOTH B (400) and reply end C (430) must survive!
++    try std.testing.expect(store.find(&idle_prompt, &.{}, &.{}) == null);
++    var drifted: [440]u32 = undefined;
++    @memcpy(drifted[0..410], &prompt_t);
++    for (drifted[410..], 0..) |*tok, i| tok.* = @intCast(7700 + i);
++    try std.testing.expectEqual(@as(u32, 400), store.find(&drifted, &.{}, &.{}).?.at);
++    var clean_next: [440]u32 = undefined;
++    @memcpy(clean_next[0..410], &prompt_t);
++    @memcpy(clean_next[410..430], &gen);
++    for (clean_next[430..], 0..) |*tok, i| tok.* = @intCast(6000 + i);
++    try std.testing.expectEqual(@as(u32, 430), store.find(&clean_next, &.{}, &.{}).?.at);
++}
+-- 
+2.54.0 (Apple Git-157)
+
