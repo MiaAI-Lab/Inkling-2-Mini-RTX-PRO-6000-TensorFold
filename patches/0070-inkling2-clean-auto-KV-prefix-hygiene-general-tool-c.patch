@@ -1,0 +1,383 @@
+From 38bef13f5e37439744768b57774016263367e4d3 Mon Sep 17 00:00:00 2001
+From: Mladen Lotar <994234+lotar@users.noreply.github.com>
+Date: Sat, 12 Dec 2026 10:47:13 +0100
+Subject: [PATCH 70/74] inkling2: clean auto KV prefix hygiene, general
+ tool-call wrap, and internal NLL
+
+---
+ zig/src/core/lane_cache_queue.zig          | 98 ++++++++++++++++++++++
+ zig/src/core/lanes/engine.zig              |  2 +-
+ zig/src/core/lanes/stream.zig              | 96 +++++++++++++++++++--
+ zig/src/families/inkling2/mini_backend.zig | 24 +++++-
+ zig/src/server/server.zig                  | 19 ++++-
+ 5 files changed, 228 insertions(+), 11 deletions(-)
+
+diff --git a/zig/src/core/lane_cache_queue.zig b/zig/src/core/lane_cache_queue.zig
+index b12fb8a..e9fe7ef 100644
+--- a/zig/src/core/lane_cache_queue.zig
++++ b/zig/src/core/lane_cache_queue.zig
+@@ -69,10 +69,16 @@ pub fn interrupted(h: *LaneHost, job: *Job, stream: *anyopaque, at: u32) void {
+     keepAt(h, job, stream, at, true);
+ }
+ 
++/// Skip post-decode snapshotting on forced warn/wrap/loop turns or length truncation to preserve the pre-turn prefix.
++pub fn shouldKeepDecoded(s: *const lanes.Stream) bool {
++    return s.first_forced_at == null and s.reason != .length;
++}
++
+ /// Snapshot a finished stream's live post-decode KV state (`prompt ++ emitted[0..at-prompt.len]`) before release.
+ pub fn keepDecoded(h: *LaneHost, job: *Job, s: *lanes.Stream, at: u32) void {
+     const store = h.cache orelse return;
+     const r = job.request;
++    if (!shouldKeepDecoded(s)) return;
+     if (r.promptOnly() or r.prompt_logprobs != null or r.untaught or r.max_tokens == 0) return;
+     const p_len = r.prompt.len;
+     if (at <= p_len or at - p_len > s.emitted().len) return;
+@@ -211,3 +217,95 @@ test "queued cache: one snapshot protects each job's deepest usable prefix inclu
+ test {
+     _ = @import("lane_cache_promise_test.zig");
+ }
++
++test "keepDecoded skips forced warn/wrap and length-truncated turns to prevent KV prefix collapse to system prompt" {
++    const Fake = @import("prompt_cache_fake.zig").Fake;
++    const policy = @import("prompt_cache_policy.zig");
++    const a = std.testing.allocator;
++    var f: Fake = .{ .gpa = a };
++    // Tight budget (pooled family charges 90 + at): holds 127 (217) + 400 (490) = 707, NOT 127 + 400 + 436 (1233).
++    var store = pc.Store.init(a, f.pooled(), .{ .min_prompt = 0 }, 1050);
++    defer store.deinit();
++
++    // Build Turn t prompt (410 tokens: 127-token shared system prefix + conversation history up to 400).
++    var prompt_t: [410]u32 = undefined;
++    for (&prompt_t, 0..) |*tok, i| tok.* = @intCast(100 + i);
++    // Keep shared system prefix at 127 and Turn t prompt mark at 400 (born = 410).
++    try store.shared_keys.append(a, pc.Store.sharedKey(prompt_t[0..127]));
++    f.at = 127;
++    try std.testing.expect(store.keepBorn(&prompt_t, 127, 127, null, &.{}, &.{}));
++    f.at = 400;
++    try std.testing.expect(store.keepBorn(&prompt_t, 410, 400, null, &.{}, &.{}));
++
++    var h: LaneHost = .{ .gpa = a, .io = std.testing.io, .core = undefined, .info_ = .{} };
++    h.cache = &store;
++
++    const req_t: @import("engine_api.zig").Request = .{ .prompt = &prompt_t, .max_tokens = 256 };
++    var job_t: Job = .{ .host = &h, .id = 1, .request = &req_t, .sink = undefined };
++
++    // Case 1: Turn t fires forced warn1/wrap at emitted offset 20, then finishes at 460 tokens.
++    var forced_s = try lanes.Stream.init(a, .{
++        .id = "forced-turn",
++        .prompt = &prompt_t,
++        .max_new = 256,
++        .think_budget = 40,
++        .think_warn = &.{ 9001, 9002 },
++        .think_warn_at = 20,
++        .think_close = &.{ 9003, 9004 },
++        .think_end = 9004,
++    });
++    defer forced_s.deinit(a);
++    var gen_pre: [20]u32 = undefined;
++    for (&gen_pre, 0..) |*tok, i| tok.* = @intCast(2000 + i);
++    _ = try forced_s.commit(a, &gen_pre, &.{});
++    const w0 = try forced_s.startCloseAt(a, 20);
++    _ = try forced_s.commit(a, &.{ w0, forced_s.popForce().?, 3000, 3001, 9004, 4000 }, &.{});
++    forced_s.finished = true;
++    forced_s.reason = .stop;
++    try std.testing.expectEqual(@as(?usize, 20), forced_s.first_forced_at);
++    try std.testing.expect(!shouldKeepDecoded(&forced_s));
++
++    f.at = @intCast(prompt_t.len + forced_s.emitted().len);
++    keepDecoded(&h, &job_t, &forced_s, f.at);
++
++    // Pre-injection prompt snapshot at 400 stays newest and unextended (no poisoned 436 entry).
++    const e_400 = store.find(&prompt_t, &.{}, &.{}).?;
++    try std.testing.expectEqual(@as(u32, 400), e_400.at);
++    try std.testing.expect(!policy.extended(&store, e_400));
++
++    // Turn t+1 BPE re-tokenization diverges right before forced warn1 (token 410+19 merged with '\n\n').
++    var prompt_t1: [470]u32 = undefined;
++    @memcpy(prompt_t1[0..410], &prompt_t);
++    @memcpy(prompt_t1[410..429], gen_pre[0..19]);
++    prompt_t1[429] = 77777; // BPE merged token replacing gen_pre[19] + '\n\n'
++    for (prompt_t1[430..], 0..) |*tok, i| tok.* = @intCast(5000 + i);
++    const hit_t1 = store.find(&prompt_t1, &.{}, &.{}).?;
++    // Must hit clean 400-token pre-turn prefix, never collapsing to the 127-token system prefix.
++    try std.testing.expectEqual(@as(u32, 400), hit_t1.at);
++
++    // Case 2: Length-truncated turn (FormatError) must also skip keepDecoded and preserve 400.
++    var trunc_s = try lanes.Stream.init(a, .{ .id = "trunc-turn", .prompt = &prompt_t, .max_new = 256 });
++    defer trunc_s.deinit(a);
++    _ = try trunc_s.commit(a, &gen_pre, &.{});
++    trunc_s.finished = true;
++    trunc_s.reason = .length;
++    try std.testing.expect(!shouldKeepDecoded(&trunc_s));
++    f.at = @intCast(prompt_t.len + trunc_s.emitted().len);
++    keepDecoded(&h, &job_t, &trunc_s, f.at);
++    try std.testing.expectEqual(@as(u32, 400), store.find(&prompt_t1, &.{}, &.{}).?.at);
++
++    // Case 3: Clean turn (no forced intervention, normal stop) still snapshots post-decode KV for full next-turn hit.
++    var clean_s = try lanes.Stream.init(a, .{ .id = "clean-turn", .prompt = &prompt_t, .max_new = 256 });
++    defer clean_s.deinit(a);
++    _ = try clean_s.commit(a, &gen_pre, &.{});
++    clean_s.finished = true;
++    clean_s.reason = .stop;
++    try std.testing.expect(shouldKeepDecoded(&clean_s));
++    f.at = @intCast(prompt_t.len + clean_s.emitted().len);
++    keepDecoded(&h, &job_t, &clean_s, f.at);
++    var prompt_t1_clean: [440]u32 = undefined;
++    @memcpy(prompt_t1_clean[0..410], &prompt_t);
++    @memcpy(prompt_t1_clean[410..430], &gen_pre);
++    for (prompt_t1_clean[430..], 0..) |*tok, i| tok.* = @intCast(6000 + i);
++    try std.testing.expectEqual(@as(u32, 430), store.find(&prompt_t1_clean, &.{}, &.{}).?.at);
++}
+diff --git a/zig/src/core/lanes/engine.zig b/zig/src/core/lanes/engine.zig
+index 18bfe5e..756c072 100644
+--- a/zig/src/core/lanes/engine.zig
++++ b/zig/src/core/lanes/engine.zig
+@@ -359,7 +359,7 @@ pub const Engine = struct {
+             cut = c;
+             path = path[0 .. c + 1];
+             committed.shrinkRetainingCapacity(c);
+-            try committed.append(a, try s.startClose(e.gpa));
++            try committed.append(a, try s.startCloseAt(e.gpa, s.emitted().len + c));
+         }
+         s.rounds += 1;
+         var committed_rows: []LogRow = &.{};
+diff --git a/zig/src/core/lanes/stream.zig b/zig/src/core/lanes/stream.zig
+index 86126e3..e5b125e 100644
+--- a/zig/src/core/lanes/stream.zig
++++ b/zig/src/core/lanes/stream.zig
+@@ -207,6 +207,7 @@ pub const Stream = struct {
+     adapt_cue_count: u16 = 0,
+     warned: bool = false, // stage-1 warning is written
+     warned2: bool = false, // stage-2 warning is written: the next cut is the budget's close
++    first_forced_at: ?usize = null, // emitted() index of first forced intervention (warn1/warn2/wrap/loop_guard)
+     think_open: bool,
+     answer_max: u32,
+     answer_from: ?usize = null, // emitted() index after the first `think_end`: the answer starts there
+@@ -551,11 +552,18 @@ pub const Stream = struct {
+ 
+     /// The index the thinking budget replaces with `think_close[0]`, or null if the block closed first.
+     pub fn thinkCut(s: *const Stream, tokens: anytype) ?usize {
+-        if (!s.budgetActive()) return null;
++        if (s.think_budget == 0 or s.think_close.len == 0) return null;
++        var open = s.think_open;
++        if (!open and !s.think_arm) return null;
++        const cut = s.cutAt();
+         const done = s.emitted().len;
+         for (tokens, 0..) |t, i| {
+-            if (done + i + 1 >= s.cutAt()) return i;
+-            if (@as(i64, t) == s.think_end) return null;
++            if (open) {
++                if (done + i + 1 >= cut) return i;
++                if (@as(i64, t) == s.think_end) open = false;
++            } else if (@as(i64, t) == s.think_start) {
++                open = true;
++            }
+         }
+         return null;
+     }
+@@ -572,9 +580,27 @@ pub const Stream = struct {
+ 
+     /// Begin the thinking budget's close: its first token now, the rest forced after it.
+     pub fn startClose(s: *Stream, gpa: Allocator) !u32 {
++        return s.startCloseAt(gpa, s.emitted().len);
++    }
++
++    /// Record the emitted() index of the first forced intervention (warn1/warn2/wrap/loop_guard).
++    pub fn noteForced(s: *Stream, at: usize) void {
++        if (s.first_forced_at == null) s.first_forced_at = at;
++    }
++
++    /// Observe one finite chosen-token NLL (-log P(token)) directly when logprobs=true was omitted.
++    pub fn observeNll(s: *Stream, nll: f32) void {
++        if (!s.think_open or s.adaptive_think.tier_count <= 1 or !std.math.isFinite(nll)) return;
++        const clamped: f32 = @max(@as(f32, 0.0), nll);
++        s.adapt_nll_ema = if (s.adapt_nll_tokens == 0) clamped else 0.85 * s.adapt_nll_ema + 0.15 * clamped;
++        s.adapt_nll_tokens +|= 1;
++    }
++
++    pub fn startCloseAt(s: *Stream, gpa: Allocator, at: usize) !u32 {
+         if (s.warnDue()) { // the block stays open: the model reads the note and goes on to the budget
+             try s.force.ensureTotalCapacity(gpa, s.think_warn.len - 1);
+             s.warned = true;
++            s.noteForced(at);
+             s.force.clearRetainingCapacity();
+             s.force.appendSliceAssumeCapacity(s.think_warn[1..]);
+             return s.think_warn[0];
+@@ -582,12 +608,14 @@ pub const Stream = struct {
+         if (s.warn2Due()) { // stage-2 final wrap-up: the block stays open through to the budget's close
+             try s.force.ensureTotalCapacity(gpa, s.think_warn2.len - 1);
+             s.warned2 = true;
++            s.noteForced(at);
+             s.force.clearRetainingCapacity();
+             s.force.appendSliceAssumeCapacity(s.think_warn2[1..]);
+             return s.think_warn2[0];
+         }
+         try s.force.ensureTotalCapacity(gpa, s.think_close.len - 1);
+         s.think_open = false;
++        s.noteForced(at);
+         s.force.clearRetainingCapacity();
+         s.force.appendSliceAssumeCapacity(s.think_close[1..]);
+         return s.think_close[0];
+@@ -657,9 +685,7 @@ pub const Stream = struct {
+                 s.adapt_cue_pos +%= 1;
+                 s.adapt_cue_count = s.adapt_cue_count + hit - prev;
+                 if (rows.len > 0 and std.math.isFinite(rows[i].logprob)) {
+-                    const nll: f32 = @max(@as(f32, 0.0), -rows[i].logprob);
+-                    s.adapt_nll_ema = if (s.adapt_nll_tokens == 0) nll else 0.85 * s.adapt_nll_ema + 0.15 * nll;
+-                    s.adapt_nll_tokens +|= 1;
++                    s.observeNll(-rows[i].logprob);
+                 }
+             }
+             landed += 1;
+@@ -690,6 +716,7 @@ pub const Stream = struct {
+                     s.reason = .stop;
+                 } else {
+                     s.think_open = false;
++                    s.noteForced(s.emitted().len);
+                     s.force.clearRetainingCapacity();
+                     s.force.appendSliceAssumeCapacity(s.think_close);
+                 }
+@@ -923,3 +950,60 @@ test "adaptive effort: non-head (suffix copy) rounds ignored and 0.38 default av
+     try std.testing.expect(!s.maybePromoteThink(&.{2000}));
+     try std.testing.expectEqual(@as(u8, 0), s.adapt_tier);
+ }
++
++test "forced intervention records exact first_forced_at across warn1, warn2, wrap and OOM" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{
++        .id = "forced-at",
++        .prompt = &.{ 1, 2, 3 },
++        .max_new = 64,
++        .think_budget = 20,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 5,
++        .think_warn2 = &.{ 82, 83 },
++        .think_warn2_at = 12,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++    });
++    defer s.deinit(gpa);
++    _ = try s.commit(gpa, &.{ 10, 11, 12, 13 }, &.{});
++    try std.testing.expectEqual(@as(?usize, null), s.first_forced_at);
++    var fail = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
++    try std.testing.expectError(error.OutOfMemory, s.startCloseAt(fail.allocator(), 5));
++    try std.testing.expectEqual(@as(?usize, null), s.first_forced_at);
++    try std.testing.expectEqual(@as(u32, 80), try s.startCloseAt(gpa, 5));
++    try std.testing.expectEqual(@as(?usize, 5), s.first_forced_at);
++    try std.testing.expectEqual(@as(u32, 82), try s.startCloseAt(gpa, 12));
++    try std.testing.expectEqual(@as(?usize, 5), s.first_forced_at);
++    try std.testing.expectEqual(@as(u32, 90), try s.startCloseAt(gpa, 20));
++    try std.testing.expectEqual(@as(?usize, 5), s.first_forced_at);
++}
++
++test "adaptive effort: internal observeNll promotes tier 0->1 without logprobs=true" {
++    const gpa = std.testing.allocator;
++    var s = try Stream.init(gpa, .{
++        .id = "nll-internal",
++        .prompt = &.{1},
++        .max_new = 16384,
++        .think_budget = 1024,
++        .think_warn = &.{ 80, 81 },
++        .think_warn_at = 614,
++        .think_close = &.{ 90, 91 },
++        .think_end = 91,
++        .adaptive_think = .{ .tiers = .{ 1024, 4096, 12288, 0 }, .tier_count = 3, .nll_thr = 0.70 },
++    });
++    defer s.deinit(gpa);
++    try std.testing.expectEqual(@as(?u8, null), s.logprobs);
++    for (0..8) |_| s.observeDraftRound(true, 7, 6);
++    for (0..20) |_| s.observeNll(1.15);
++    s.observeNll(std.math.nan(f32));
++    try std.testing.expectEqual(@as(u32, 20), s.adapt_nll_tokens);
++    try std.testing.expect(s.adapt_nll_ema > 0.70);
++    var tok: [613]u32 = undefined;
++    for (&tok, 0..) |*x, i| x.* = @intCast(1000 + i);
++    _ = try s.commit(gpa, &tok, &.{});
++    try std.testing.expect(s.maybePromoteThink(&[_]u32{2000}));
++    try std.testing.expectEqual(@as(u8, 1), s.adapt_tier);
++    try std.testing.expectEqual(@as(u32, 4096), s.think_budget);
++}
++
+diff --git a/zig/src/families/inkling2/mini_backend.zig b/zig/src/families/inkling2/mini_backend.zig
+index af15c52..741e29e 100644
+--- a/zig/src/families/inkling2/mini_backend.zig
++++ b/zig/src/families/inkling2/mini_backend.zig
+@@ -621,6 +621,28 @@ pub const Mini = struct {
+                     rows_out[i] = .{ .token = pick, .logprob = @floatCast(@log(prob)), .count = 0 };
+                 }
+             }
++        } else if (w.stream.logprobs == null and w.stream.think_open and w.stream.adaptive_think.tier_count > 1 and l.rule_host.inv_t == 1.0 and w.stream.force.items.len == 0) {
++            // Zero-cost internal chosen-token NLL for adaptive auto effort without requiring client logprobs=true.
++            const kept_n = @min(g, bv.committed(w.tokens, picks, &emitted));
++            for (0..kept_n) |i| {
++                const pick = picks[i];
++                if (@as(i64, pick) == w.stream.think_end) break;
++                const row = words[i * bv.law_words ..][0..bv.law_words];
++                if (row[0] != (bv.full_flag | bv.top)) continue;
++                // Skip outside-drawn tokens: bv.fullLaw maps them to aggregate tail mass z_out/Z, not P(pick).
++                var in_cand = false;
++                for (row[2..][0..bv.top]) |cid| {
++                    if (cid == pick) {
++                        in_cand = true;
++                        break;
++                    }
++                }
++                if (!in_cand) continue;
++                const prob = p[i].at(pick);
++                if (prob > 0 and std.math.isFinite(prob)) {
++                    w.stream.observeNll(@floatCast(-@log(prob)));
++                }
++            }
+         }
+     }
+ 
+@@ -1222,7 +1244,7 @@ pub const Mini = struct {
+ 
+     fn release(ptr: *anyopaque, s: *Stream) void {
+         const x = self(ptr);
+-        if (decodeSnapOn() and s.finished and !s.isCancelled() and s.problem.len == 0) {
++        if (decodeSnapOn() and s.finished and !s.isCancelled() and s.problem.len == 0 and s.first_forced_at == null and s.reason != .length) {
+             if (s.reuse.hook) |hk| if (hk.decoded) |dec| {
+                 if (x.lanes.getPtr(s)) |l| {
+                     const p_len = s.prompt().len;
+diff --git a/zig/src/server/server.zig b/zig/src/server/server.zig
+index 959565b..ea7dc20 100644
+--- a/zig/src/server/server.zig
++++ b/zig/src/server/server.zig
+@@ -274,9 +274,9 @@ pub const Server = struct {
+         if (text.vtable.format == .inkling and srv.think_close.len == 0) if (text.tokenId("<|end_message|>")) |end| if (text.tokenId("<|content_thinking|>")) |open| {
+             // a budget's close in the model's own voice: a note at think_warn_pct of the budget (TF_INKLING2_THINK_WARN),
+             // then a last line and the block's end (TF_INKLING2_THINK_WRAP); "0" or empty writes the bare end
+-            const wrap = envText("TF_INKLING2_THINK_WRAP", "\n\nThat is my thinking budget. I stop deliberating here, commit to the best concrete result derived above (never emit a placeholder 0 or blank answer), finish any remaining final step directly in my response, and end with the exact requested final answer.\n");
+-            const warn = envText("TF_INKLING2_THINK_WARN", "\n\n(Check-in: I have used over half my thinking budget. Stay focused on the most promising derivation, complete the concrete calculation without restarting dead-end paths, and work steadily toward a definite answer.)\n\n");
+-            const warn2 = envText("TF_INKLING2_THINK_WARN2", "\n\n(Final wrap-up: my thinking budget is almost finished. Stop exploring alternatives now, finish the exact final calculation or option selection from the work above, and lock in a concrete final answer in the next few lines.)\n\n");
++            const wrap = envText("TF_INKLING2_THINK_WRAP", default_inkling2_think_wrap);
++            const warn = envText("TF_INKLING2_THINK_WARN", default_inkling2_think_warn);
++            const warn2 = envText("TF_INKLING2_THINK_WARN2", default_inkling2_think_warn2);
+             srv.think_close = try std.mem.concat(a, u32, &.{ if (wrap.len > 0) try text.encode(a, wrap, false) else &.{}, &.{end} });
+             srv.think_close_end = end;
+             srv.think_start = open;
+@@ -647,6 +647,19 @@ fn needsUserAfterTool(source: []const u8) bool {
+     return std.mem.indexOf(u8, source, "No user query found") != null;
+ }
+ 
++pub const default_inkling2_think_wrap = "\n\nThat is my thinking budget. I stop deliberating here, commit to the approach above, and now give my response directly and completely: the final answer or the next tool call, with no second-guessing.\n";
++pub const default_inkling2_think_warn = "\n\n(Note to self: over half my thinking budget is used. Stay focused on the most promising approach without restarting dead-end paths, and work steadily toward the final answer or the next tool call.)\n\n";
++pub const default_inkling2_think_warn2 = "\n\n(Note to self: most of my thinking budget is used. No new alternatives and no re-checking from here: commit to the clearest approach from the work above and wrap up for the final answer or the next tool call in a few lines.)\n\n";
++
++test "Inkling 2 think budget defaults use general tool-call wording with zero math or MCQ bias" {
++    for ([_][]const u8{ default_inkling2_think_wrap, default_inkling2_think_warn, default_inkling2_think_warn2 }) |text| {
++        try std.testing.expect(std.mem.indexOf(u8, text, "or the next tool call") != null);
++        try std.testing.expect(std.mem.indexOf(u8, text, "concrete calculation") == null);
++        try std.testing.expect(std.mem.indexOf(u8, text, "option selection") == null);
++        try std.testing.expect(std.mem.indexOf(u8, text, "placeholder 0") == null);
++    }
++}
++
+ test "queue phase: server notes measured waits only when explicitly enabled" {
+     const defaults: Config = .{ .served_name = "test", .model_ids = &.{"test"} };
+     try std.testing.expect(!defaults.phase_metrics);
+-- 
+2.54.0 (Apple Git-157)
+
